@@ -333,7 +333,13 @@ mod tests {
     fn a_program_that_finishes_gives_what_it_printed() {
         let (result, tree, _) = shell_within("echo fake-s3cret", ENOUGH);
         assert_eq!(result, Ok(Secret::new("fake-s3cret")));
-        assert!(!tree.alive());
+        // Nothing stopped it, so what is left is waited for: on Windows its process may still be
+        // counted for a moment after it ended.
+        let deadline = Instant::now() + STOP_WAIT;
+        while tree.alive() && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        assert!(!tree.alive(), "a process of the command is still running");
         // Only the last line end goes.
         #[cfg(windows)]
         let (two_lines, expected) = ("echo one& echo two", "one\r\ntwo");
