@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::Secret;
 use crate::auth::authenticate;
+use crate::forwards::Forwards;
 use crate::hostkeys::{self, HostKeyTypes, KnownHosts};
 use crate::log::Log;
 use crate::{
@@ -326,12 +327,6 @@ impl Lifecycle {
     }
 }
 
-/// Session handler for a hop: verifies the server key and reports if it goes down.
-/// Where the channels a server opens for a remote forward go, by the port it listens on
-/// (SSH-67): each forward's receiver.
-pub(crate) type Forwarded =
-    Arc<Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<ByteStream>>>>;
-
 /// Whether a session of the route asked its server to forward the person's agent (SSH-71):
 /// until then, an `auth-agent@openssh.com` channel the server opens is refused.
 pub(crate) type AgentForwarding = Arc<std::sync::atomic::AtomicBool>;
@@ -347,9 +342,10 @@ fn accepts_server_channel(last_hop: bool, asked: bool) -> bool {
     last_hop && asked
 }
 
+/// Session handler for a hop: verifies the server key and reports if it goes down.
 pub(crate) struct HopHandler {
     /// The remote forwards of the route (only the last hop's server opens such channels).
-    forwarded: Forwarded,
+    forwards: Arc<Forwards>,
     /// Whether the agent may be forwarded to the last hop.
     agent_forwarding: AgentForwarding,
     /// The X11 forwarding of the last hop, once asked for.
@@ -373,25 +369,19 @@ pub(crate) struct HopHandler {
 impl client::Handler for HopHandler {
     type Error = russh::Error;
 
-    /// A channel the server opens for a remote forward: handed to the forward listening on that
-    /// port; one nobody asked for is refused.
+    /// A channel the server opens for a remote forward: handed to the forward it is for
+    /// ([`Forwards::find`]); one nobody asked for is refused.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<client::Msg>,
-        _connected_address: &str,
+        connected_address: &str,
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let sender = self
-            .forwarded
-            .lock()
-            .expect("lock poisoned")
-            .get(&connected_port)
-            .cloned();
-        match sender {
+        match self.forwards.find(connected_address, connected_port) {
             Some(sender) if accepts_server_channel(self.last_hop, true) => {
                 reply.accept().await;
                 let _ = sender.send(ByteStream::new(channel.into_stream()));
@@ -608,7 +598,7 @@ pub struct Route {
     hop_host_keys: Vec<Arc<Mutex<Option<HostKeyProof>>>>,
     hop_logins: Vec<Login>,
     /// Where the channels of remote forwards go (SSH-67).
-    forwarded: Forwarded,
+    forwards: Arc<Forwards>,
     /// Whether the last hop may use the person's agent (SSH-71).
     agent_forwarding: AgentForwarding,
     /// The last hop's X11 forwarding, once asked for (SSH-72).
@@ -703,7 +693,7 @@ impl Route {
         let mut logins = Vec::new();
         let known = Arc::new(known_hosts.clone());
         let lifecycle = Lifecycle::new();
-        let forwarded: Forwarded = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let forwards = Arc::new(Forwards::default());
         let agent_forwarding = AgentForwarding::default();
         let x11 = X11Slot::default();
         let mut sessions: Vec<Arc<Handle<HopHandler>>> = Vec::new();
@@ -729,7 +719,7 @@ impl Route {
                 asking: asking.clone(),
             });
             let handler = HopHandler {
-                forwarded: forwarded.clone(),
+                forwards: forwards.clone(),
                 agent_forwarding: agent_forwarding.clone(),
                 x11: x11.clone(),
                 last_hop: hop + 1 == spec.hops.len(),
@@ -929,7 +919,7 @@ impl Route {
         route.hop_algorithms = negotiated;
         route.hop_host_keys = host_keys;
         route.hop_logins = logins;
-        route.forwarded = forwarded;
+        route.forwards = forwards;
         route.agent_forwarding = agent_forwarding;
         route.x11 = x11;
         Ok(route)
@@ -944,15 +934,15 @@ impl Route {
             hop_algorithms: Vec::new(),
             hop_host_keys: Vec::new(),
             hop_logins: Vec::new(),
-            forwarded: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            forwards: Arc::new(Forwards::default()),
             agent_forwarding: AgentForwarding::default(),
             x11: X11Slot::default(),
         }
     }
 
-    /// The table remote forwards register their receivers in.
-    pub(crate) fn forwarded(&self) -> &Forwarded {
-        &self.forwarded
+    /// The route's remote forwards.
+    pub(crate) fn forwards(&self) -> &Forwards {
+        &self.forwards
     }
 
     /// The route's X11 forwarding to `display` (SSH-72): the one already made for an earlier

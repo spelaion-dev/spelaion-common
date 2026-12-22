@@ -52,7 +52,7 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 | `crates/spelaion-files`: `secret_process` | SpelaionDB, `crates/spelaion-ssh/src/process_tree.rs` | the same |
 | `crates/spelaion-files/tests/fixtures/shared` | SpelaionDB's files, through SpelaionSSH's `tests/fixtures/spelaiondb` | its `README.md` says |
 
-The transport's code is unchanged; only comments that pointed at SpelaionSSH's documents and the
+The transport's code came unchanged; only comments that pointed at SpelaionSSH's documents and the
 name of the tests' support crate (`spelaion-testing`, was `spelaionssh-testing`) differ. The test
 servers came without the hosts for containers and Kubernetes, which only SpelaionSSH's core uses.
 `Cargo.lock` started from SpelaionSSH's, so the versions are the ones its tests passed with.
