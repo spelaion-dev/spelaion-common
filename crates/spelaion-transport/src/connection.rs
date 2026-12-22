@@ -3,6 +3,7 @@
 //! channels (forwards) are opened. One connection carries every use of a server (ADR-003).
 
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -282,7 +283,7 @@ impl Connection {
             .forwarded()
             .lock()
             .expect("lock poisoned")
-            .insert(port, sender);
+            .insert((address.to_owned(), port), sender);
         Ok(RemoteForward {
             address: address.to_owned(),
             port,
@@ -386,20 +387,28 @@ impl RemoteForward {
 
 impl Drop for RemoteForward {
     fn drop(&mut self) {
-        self.connection
-            .inner
-            .route
-            .forwarded()
-            .lock()
-            .expect("lock poisoned")
-            .remove(&self.port);
+        // From here its connections are refused. It is forgotten only once the server stops:
+        // until then, one could be taken for the port's only other forward's.
+        self.incoming.close();
         // The server stops listening; a connection that is gone has nothing to stop.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let connection = self.connection.clone();
             let (address, port) = (self.address.clone(), self.port);
             runtime.spawn(async move {
                 if let Ok(session) = connection.session() {
-                    let _ = session.cancel_tcpip_forward(address, port).await;
+                    let _ = session.cancel_tcpip_forward(address.clone(), port).await;
+                }
+                let mut forwards = connection
+                    .inner
+                    .route
+                    .forwarded()
+                    .lock()
+                    .expect("lock poisoned");
+                // Unless the same was asked for again meanwhile.
+                if let Entry::Occupied(forward) = forwards.entry((address, port))
+                    && forward.get().is_closed()
+                {
+                    forward.remove();
                 }
             });
         }

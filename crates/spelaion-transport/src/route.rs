@@ -327,10 +327,31 @@ impl Lifecycle {
 }
 
 /// Session handler for a hop: verifies the server key and reports if it goes down.
-/// Where the channels a server opens for a remote forward go, by the port it listens on
-/// (SSH-67): each forward's receiver.
-pub(crate) type Forwarded =
-    Arc<Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<ByteStream>>>>;
+/// Where the channels a server opens for a remote forward go, by the address and port it was
+/// asked to listen on (SSH-67): each forward's receiver. A dropped forward stays, closed, until
+/// the server was told to stop.
+pub(crate) type Forwarded = Arc<Mutex<Forwards>>;
+
+type Forwards =
+    std::collections::HashMap<(String, u32), tokio::sync::mpsc::UnboundedSender<ByteStream>>;
+
+/// The forward a connection to `address`:`port` of the server is for. A server may say the
+/// address in its own way (`127.0.0.1` for `localhost`): then it is the port's only forward, and
+/// with several nothing is guessed, or it would reach another one's destination.
+fn forward_for(
+    forwards: &Forwards,
+    address: &str,
+    port: u32,
+) -> Option<tokio::sync::mpsc::UnboundedSender<ByteStream>> {
+    let found = forwards.get(&(address.to_owned(), port)).or_else(|| {
+        let mut on_port = forwards.iter().filter(|((_, on), _)| *on == port);
+        match (on_port.next(), on_port.next()) {
+            (Some((_, only)), None) => Some(only),
+            (_, _) => None,
+        }
+    });
+    found.filter(|forward| !forward.is_closed()).cloned()
+}
 
 /// Whether a session of the route asked its server to forward the person's agent (SSH-71):
 /// until then, an `auth-agent@openssh.com` channel the server opens is refused.
@@ -374,23 +395,22 @@ impl client::Handler for HopHandler {
     type Error = russh::Error;
 
     /// A channel the server opens for a remote forward: handed to the forward listening on that
-    /// port; one nobody asked for is refused.
+    /// address and port ([`forward_for`]); one nobody asked for is refused.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<client::Msg>,
-        _connected_address: &str,
+        connected_address: &str,
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let sender = self
-            .forwarded
-            .lock()
-            .expect("lock poisoned")
-            .get(&connected_port)
-            .cloned();
+        let sender = forward_for(
+            &self.forwarded.lock().expect("lock poisoned"),
+            connected_address,
+            connected_port,
+        );
         match sender {
             Some(sender) if accepts_server_channel(self.last_hop, true) => {
                 reply.accept().await;

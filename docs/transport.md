@@ -286,9 +286,11 @@ where `puttygen` is PuTTY's window). The dev profile builds rsa, crypto-bigint, 
 argon2, blake2, bcrypt-pbkdf and blowfish optimized, or RSA 4096 and Argon2 take minutes.
 
 Remote forwards (SSH-67): `Connection::forward_remote` sends `tcpip-forward` to the last hop
-and registers a receiver by port in the route's `Forwarded` table; `HopHandler` accepts a
-`forwarded-tcpip` channel only for a port in it (others are refused) and hands its stream over.
-Dropping the `RemoteForward` cancels it on the server.
+and registers a receiver by address and port in the route's `Forwarded` table; `HopHandler`
+accepts a `forwarded-tcpip` channel only for a forward in it (others are refused) and hands its
+stream over. An address the server says in another way than it was asked is taken only when the
+port has one forward. Dropping the `RemoteForward` cancels it on the server.
+`tests/remote_forwards.rs` tries it against a server of its own.
 
 A session's options (SSH-71): `SessionChannel::set_env` and `forward_agent` answer `false` when
 the server refuses, never an error. `forward_agent` first sets the route's `AgentForwarding`
