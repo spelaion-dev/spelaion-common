@@ -7,8 +7,8 @@ The code that the three Spelaion products share:
 
 | Crate | Holds | State |
 |---|---|---|
-| `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Not here yet |
-| `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Not here yet |
+| `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Here |
+| `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here: [`docs/files.md`](docs/files.md) |
 
 What goes in each crate, what stays in the products and why:
 [ADR-001 of SpelaionAPI](https://github.com/spelaion-dev/spelaionapi/blob/dev/docs/adr/0001-shared-code.md).
@@ -18,7 +18,8 @@ By tag, never by branch. Nothing is published on crates.io.
 
 ```toml
 [dependencies]
-spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "vX.Y.Z" }
+spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
+spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
 ```
 
 The product's `deny.toml` allows this one address:
@@ -41,6 +42,23 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 
 | Here | From | Commit |
 |---|---|---|
+| `crates/spelaion-transport` | SpelaionSSH, `crates/spelaion-transport` | `a854f14ca4d1128aed6a4d640e5314732667dd73` |
+| `docs/transport.md` | SpelaionSSH, `docs/agent-map/transport.md` | the same |
+| `testing/support`, `testing/docker` | SpelaionSSH, the same folders | the same |
+| `crates/spelaion-files`: `profiles`, `types`, `user`, `vars`, `reference`, `trust`, `known_hosts`, `problem`, `atomic`, `edit` | SpelaionSSH, `crates/spelaionssh-config`: `profiles`, `types`, `vars`, `references`, `trust`, `problem`, `atomic`, and parts of `save`, `model` and `invalid` | `a854f14ca4d1128aed6a4d640e5314732667dd73` |
+| `crates/spelaion-files`: `keychain`, `secret_reading`, parts of `secret_programs` | SpelaionSSH, `crates/spelaionssh-core/src/secrets.rs` | the same |
+| `crates/spelaion-files`: `secret` | SpelaionSSH, `crates/spelaion-transport/src/secret.rs` | the same |
+| `crates/spelaion-files`: `keychain_names`, the time limit of `secret_programs` | SpelaionDB, `crates/spelaion-config`: `accounts`, `identity`, `secrets` | `1057086ca86bec64d7edc53d44bd63c728a996fb` |
+| `crates/spelaion-files`: `secret_process` | SpelaionDB, `crates/spelaion-ssh/src/process_tree.rs` | the same |
+| `crates/spelaion-files/tests/fixtures/shared` | SpelaionDB's files, through SpelaionSSH's `tests/fixtures/spelaiondb` | its `README.md` says |
+
+The transport's code came unchanged; only comments that pointed at SpelaionSSH's documents and the
+name of the tests' support crate (`spelaion-testing`, was `spelaionssh-testing`) differ. The test
+servers came without the hosts for containers and Kubernetes, which only SpelaionSSH's core uses.
+`Cargo.lock` started from SpelaionSSH's, so the versions are the ones its tests passed with.
+
+The shared files were separated from the products' own models, so their code did change:
+[`docs/files.md`](docs/files.md) says what was decided where the two products differed.
 
 ## Which products still hold a copy
 From the first tag, shared code changes here, and the old copies receive fixes only.

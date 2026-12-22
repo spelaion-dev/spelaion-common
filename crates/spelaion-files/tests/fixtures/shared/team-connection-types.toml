@@ -1,0 +1,11 @@
+schema_version = 1
+
+[types.critical]
+name = "Critical"
+tone = "red"
+description = "Money moves here"
+confirm_execution = true
+
+[types.staging]
+name = "Staging"
+tone = "green"

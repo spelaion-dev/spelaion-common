@@ -1,0 +1,7 @@
+schema_version = 1
+
+[ssm]
+target = "i-0123456789abcdef0"
+region = "eu-west-1"
+profile = "${user.aws_profile}"
+aws = "/opt/aws/bin/aws"

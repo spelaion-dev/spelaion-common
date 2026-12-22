@@ -7,5 +7,41 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The system's keychain: one store per platform, below.
+keyring-core = "1"
+# The JSON Schema of each file, generated from its Rust types.
+schemars = "1.1"
+serde.workspace = true
+thiserror.workspace = true
+# Reading a file, with the line of each error.
+toml = { version = "1", features = ["preserve_order"] }
+# Writing one, keeping its comments and order.
+toml_edit = "0.25"
+# A secret's memory is overwritten when it is dropped.
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+# A secret's command and everything it starts, stopped together (a job object).
+win32job = "2"
+windows-native-keyring-store = { version = "1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# The same, with a process group.
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+# The Secret Service, through libdbus: the pure Rust variant brings unmaintained crates
+# (RUSTSEC-2026-0370, 0371 and 0372). `crypto-rust`: the secret crosses D-Bus encrypted,
+# without OpenSSL.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile.workspace = true
+
 [lints]
 workspace = true

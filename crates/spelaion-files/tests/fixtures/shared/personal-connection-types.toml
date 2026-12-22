@@ -1,0 +1,20 @@
+schema_version = 1
+
+[types.payments]
+name = "Payments"
+confirm_execution = true
+confirm_data_changes = true
+
+[types.prod]
+smart_commit = false
+
+[types.ledger]
+smart_commit = true
+manual_commit = true
+close_idle_after = 600
+close_idle_transaction_after = 120
+mask_columns = ["*.iban", "customers.email"]
+
+[types.dev]
+manual_commit = true
+waive_confirm_execution = true

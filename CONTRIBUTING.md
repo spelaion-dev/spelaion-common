@@ -27,8 +27,11 @@ cargo test --workspace
 cargo deny check
 ```
 
+The transport's tests need the servers of [`testing/docker`](testing/docker/README.md), and say
+SKIPPED without them.
+
 CI runs them on Windows and Linux for every pull request, and on macOS too for each push to
-`dev` and `main`.
+`dev` and `main`. The tests against the servers run on Linux.
 
 ## Pull requests
 - Pull requests target `dev`, one change each, with tests that would fail without it.
