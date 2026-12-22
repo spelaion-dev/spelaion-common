@@ -1,0 +1,11 @@
+target/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Local agent settings
+.claude/

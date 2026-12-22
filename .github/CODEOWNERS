@@ -1,0 +1,42 @@
+# A pull request that changes one of these files needs the approval of one of its owners, on
+# top of green CI (see "Branches" in AGENTS.md). The author cannot approve their own pull
+# request, so a change by one owner is approved by the other.
+#
+# Security code lives in files whose names say what they are, so the patterns below catch them
+# wherever they are created. A pull request that puts security code in a file not covered here
+# adds its line in the same pull request.
+#
+# GitHub reads this file from the base branch: a pull request that changes it is judged by the
+# version already there.
+
+# The transport's authentication: each hop's login, the agents, and reading and making keys.
+/crates/spelaion-transport/src/**/auth*     @petilolz @frglez
+/crates/spelaion-transport/src/agents.rs    @petilolz @frglez
+/crates/spelaion-transport/src/keygen.rs    @petilolz @frglez
+/crates/spelaion-transport/src/ppk.rs       @petilolz @frglez
+
+# SSH host keys: known_hosts, their verification and acceptance.
+/crates/**/*known_hosts*    @petilolz @frglez
+/crates/**/*host_key*       @petilolz @frglez
+/crates/**/*hostkey*        @petilolz @frglez
+
+# The connection log, which must never hold a password or a passphrase.
+/crates/spelaion-transport/src/log.rs       @petilolz @frglez
+
+# Secrets, their references and the keychain's names.
+/crates/**/*secret*         @petilolz @frglez
+/crates/**/*redact*         @petilolz @frglez
+/crates/**/*keychain*       @petilolz @frglez
+/crates/**/*reference*      @petilolz @frglez
+
+# The trust of team folders.
+/crates/**/*trust*          @petilolz @frglez
+
+# What may get into the binaries: licenses, advisories, sources.
+/deny.toml                  @petilolz @frglez
+
+# How to report a vulnerability, and what is promised.
+/SECURITY.md                @petilolz @frglez
+
+# CI is the reviewer: weakening it, the branch protection or this file needs a person.
+/.github/                   @petilolz @frglez
