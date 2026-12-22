@@ -8,7 +8,7 @@ The code that the three Spelaion products share:
 | Crate | Holds | State |
 |---|---|---|
 | `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Here |
-| `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here, not in a version yet: [`docs/files.md`](docs/files.md) |
+| `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here: [`docs/files.md`](docs/files.md) |
 
 What goes in each crate, what stays in the products and why:
 [ADR-001 of SpelaionAPI](https://github.com/spelaion-dev/spelaionapi/blob/dev/docs/adr/0001-shared-code.md).
@@ -18,7 +18,8 @@ By tag, never by branch. Nothing is published on crates.io.
 
 ```toml
 [dependencies]
-spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "vX.Y.Z" }
+spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
+spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
 ```
 
 The product's `deny.toml` allows this one address:
