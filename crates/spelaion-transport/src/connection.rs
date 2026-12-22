@@ -264,7 +264,8 @@ impl Connection {
 
     /// A remote forward (SSH-67): the server listens on `address`:`port` (0: a port it
     /// chooses) and each connection to it arrives as a stream on the forward. Refused when the
-    /// server does not allow it.
+    /// server does not allow it. Two may share a port with different addresses: each gets its
+    /// own connections.
     pub async fn forward_remote(
         &self,
         address: &str,
@@ -276,13 +277,7 @@ impl Connection {
             .await
             .map_err(|error| self.failed(ChannelStep::RemoteForward, &error))?;
         let port = if port == 0 { chosen } else { port };
-        let (sender, incoming) = tokio::sync::mpsc::unbounded_channel();
-        self.inner
-            .route
-            .forwarded()
-            .lock()
-            .expect("lock poisoned")
-            .insert(port, sender);
+        let incoming = self.inner.route.forwards().add(address, port);
         Ok(RemoteForward {
             address: address.to_owned(),
             port,
@@ -386,21 +381,22 @@ impl RemoteForward {
 
 impl Drop for RemoteForward {
     fn drop(&mut self) {
-        self.connection
-            .inner
-            .route
-            .forwarded()
-            .lock()
-            .expect("lock poisoned")
-            .remove(&self.port);
+        // From now on it takes nothing, and until the server says it stopped listening the
+        // route remembers it, so its late connections are refused.
+        self.incoming.close();
         // The server stops listening; a connection that is gone has nothing to stop.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let connection = self.connection.clone();
             let (address, port) = (self.address.clone(), self.port);
             runtime.spawn(async move {
                 if let Ok(session) = connection.session() {
-                    let _ = session.cancel_tcpip_forward(address, port).await;
+                    let _ = session.cancel_tcpip_forward(address.clone(), port).await;
                 }
+                connection
+                    .inner
+                    .route
+                    .forwards()
+                    .forget_closed(&address, port);
             });
         }
     }

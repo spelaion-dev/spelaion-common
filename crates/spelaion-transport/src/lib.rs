@@ -37,6 +37,7 @@
 mod agents;
 mod auth;
 mod connection;
+mod forwards;
 mod hostkeys;
 mod keygen;
 mod knock;
