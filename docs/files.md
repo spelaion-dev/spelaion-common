@@ -25,7 +25,10 @@ connections, servers or requests, and nothing here asks the person anything.
   `ProfileFile::programs` lists the rest of what a profile runs: a hop's `command`, `ssm.aws`,
   `kubernetes.kubectl`, and a `kubeconfig`, whose credential plugins run.
 - **Decide trust before using anything of a team folder.** Here a snapshot is taken and compared;
-  what is an item, and the file of trust, are the product's.
+  what is an item, and the file of trust, are the product's. An empty table leaves nothing in a
+  snapshot, so environment types need one each (`snapshot_of` says why).
+- **Forget a secret with the same two names it is read with** (`forget`, `read_or_move`), or the
+  older entry brings it back.
 - **Expand variables only in text**, never in a secret reference or a command.
 - **Show `ProgramFailure::error_output` only in the person's own window.** A script may write a
   secret there. It is not in the error's message nor in its `{:?}`.

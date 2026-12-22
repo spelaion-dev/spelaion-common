@@ -78,6 +78,18 @@ impl FromStr for SecretReference {
     }
 }
 
+/// What is shown and kept in place of a reference that is not one.
+pub const NOT_A_REFERENCE: &str = "(not a secret reference)";
+
+/// The text of a reference as it can be shown and kept: as written when it is one, and
+/// [`NOT_A_REFERENCE`] when it is not, since it may be the secret itself.
+pub fn shown_reference(text: &str) -> &str {
+    match text.parse::<SecretReference>() {
+        Ok(_) => text,
+        Err(_) => NOT_A_REFERENCE,
+    }
+}
+
 impl fmt::Display for SecretReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

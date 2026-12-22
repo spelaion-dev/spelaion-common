@@ -1,5 +1,6 @@
 //! A file that does not load: what is shown beside the rest, which still loads.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -131,12 +132,64 @@ impl FileProblem {
     }
 
     /// A TOML error, from its message and its position only: never the error's own display,
-    /// which quotes the file's line, and that line may hold a secret written by mistake.
+    /// which quotes the file's line, and never a value its message repeats: either may hold a
+    /// secret written by mistake.
     pub fn from_toml(file: &Path, text: &str, error: &toml::de::Error) -> Self {
-        let message = error.message().trim_end();
-        Self::at(file, text, error.span(), ProblemKind::Invalid, message)
-            .because(toml_reason(message))
+        let message = without_value(error.message().trim_end());
+        Self::at(file, text, error.span(), ProblemKind::Invalid, &*message)
+            .because(toml_reason(&message))
     }
+}
+
+/// serde's message without the value it repeats: `invalid type: string "hunter2", expected
+/// u16` is `invalid type: string, expected u16`, and `unknown variant` says only the ones there
+/// are. What was expected is this crate's own words, after the last `, expected `: a value that
+/// holds those words itself is cut with the rest.
+fn without_value(message: &str) -> Cow<'_, str> {
+    /// The kinds of value whose content serde writes after their name.
+    const WITH_CONTENT: [&str; 5] = [
+        "string",
+        "integer",
+        "floating point",
+        "boolean",
+        "character",
+    ];
+    /// The ones it only names.
+    const NAMED: [&str; 4] = ["map", "sequence", "byte array", "unit value"];
+    let expected = message
+        .rfind(", expected ")
+        .map_or("", |start| &message[start..]);
+    if message.starts_with("unknown variant") {
+        return Cow::Owned(format!("unknown variant{expected}"));
+    }
+    for start in ["invalid type", "invalid value"] {
+        let Some(found) = message
+            .strip_prefix(start)
+            .and_then(|rest| rest.strip_prefix(": "))
+        else {
+            continue;
+        };
+        let kind = WITH_CONTENT
+            .into_iter()
+            .find(|kind| {
+                found
+                    .strip_prefix(kind)
+                    .is_some_and(|rest| rest.starts_with(' '))
+            })
+            .or_else(|| {
+                NAMED.into_iter().find(|kind| {
+                    found
+                        .strip_prefix(kind)
+                        .is_some_and(|rest| rest.starts_with(", expected "))
+                })
+            });
+        // A kind that is not one of these may be the value itself.
+        return Cow::Owned(match kind {
+            Some(kind) => format!("{start}: {kind}{expected}"),
+            None => format!("{start}{expected}"),
+        });
+    }
+    Cow::Borrowed(message)
 }
 
 /// What a TOML error says, typed where serde words it the same every time: "unknown field
@@ -267,9 +320,9 @@ mod tests {
             }
         );
         assert_eq!(
-            toml_reason("invalid type: string \"x\", expected u16"),
+            toml_reason("invalid type: string, expected u16"),
             ProblemReason::Toml {
-                detail: "invalid type: string \"x\", expected u16".into()
+                detail: "invalid type: string, expected u16".into()
             }
         );
         // A field named in another way is not mistaken for one.
@@ -277,6 +330,52 @@ mod tests {
             toml_reason("unknown field hots"),
             ProblemReason::Toml { .. }
         ));
+    }
+
+    #[test]
+    fn serdes_messages_lose_the_value_and_keep_the_rest() {
+        for (message, expected) in [
+            (
+                r#"invalid type: string "hunter2", expected u16"#,
+                "invalid type: string, expected u16",
+            ),
+            (
+                r#"invalid type: string "a\", expected hunter2", expected u16"#,
+                "invalid type: string, expected u16",
+            ),
+            (
+                "invalid type: floating point `4815.0`, expected a string",
+                "invalid type: floating point, expected a string",
+            ),
+            (
+                "invalid value: integer `4815`, expected u8",
+                "invalid value: integer, expected u8",
+            ),
+            (
+                "invalid type: map, expected a string",
+                "invalid type: map, expected a string",
+            ),
+            // One serde does not name: whatever it is, it goes.
+            (
+                "invalid type: hunter2, expected a string",
+                "invalid type, expected a string",
+            ),
+            (
+                "invalid type: stringhunter2, expected a string",
+                "invalid type, expected a string",
+            ),
+            (
+                "unknown variant `x`, expected hunter2`, expected `http` or `socks5`",
+                "unknown variant, expected `http` or `socks5`",
+            ),
+            (
+                "unknown variant `hunter2`, there are no variants",
+                "unknown variant",
+            ),
+            ("missing field `host`", "missing field `host`"),
+        ] {
+            assert_eq!(without_value(message), expected, "{message}");
+        }
     }
 
     #[test]
