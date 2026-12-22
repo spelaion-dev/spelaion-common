@@ -1,0 +1,53 @@
+# The shared files
+
+`crates/spelaion-files`: the files a team shares in `.spelaion/`, and the person's own
+`connection-types.toml`, `user.toml` and `tunnels/` in their folder. It knows nothing of
+connections, servers or requests, and nothing here asks the person anything.
+
+| Module | Holds |
+|---|---|
+| `profiles` | `tunnels/<name>.toml`: read, checked, listed, saved |
+| `types` | `connection-types.toml`: read, checked, saved |
+| `user` | `user.toml`: whole, or only its `[vars]`, which it also edits |
+| `schemas` | Each file's JSON Schema |
+| `vars` | `${user.<name>}`, `${env:<NAME>}` and `$$` |
+| `reference` | What `password = { secret = "…" }` names, and where that is read |
+| `keychain_names` | The name of each entry in the system keychain |
+| `keychain` | The system keychain, behind a trait |
+| `secret_programs` | `op` and `cmd:`, with a time limit |
+| `secret_reading` | A secret, read from where its reference says |
+| `trust` | Snapshots of an item, compared field by field |
+| `known_hosts` | The same for a team's `known_hosts`, entry by entry |
+| `atomic`, `edit` | Replacing a file whole; keeping its comments and order |
+
+## What a caller must do
+- **Say whether a team folder may run a program** (`TeamPrograms`). There is no default.
+  `ProfileFile::programs` lists the rest of what a profile runs: a hop's `command`, `ssm.aws`,
+  `kubernetes.kubectl`, and a `kubeconfig`, whose credential plugins run.
+- **Decide trust before using anything of a team folder.** Here a snapshot is taken and compared;
+  what is an item, and the file of trust, are the product's.
+- **Expand variables only in text**, never in a secret reference or a command.
+- **Show `ProgramFailure::error_output` only in the person's own window.** A script may write a
+  secret there. It is not in the error's message nor in its `{:?}`.
+- **Read secrets off the async runtime**: the calls block, a program for up to 30 seconds.
+
+## Where the two products differed
+The code is SpelaionSSH's, checked against SpelaionDB's, which writes these files. Where they
+said different things:
+
+| What | SpelaionSSH | SpelaionDB | Here |
+|---|---|---|---|
+| `confirm_agent_writes`, `waive_smart_commit` in a type | Refused the file | Reads them | Read; the waiver is refused in a team's file |
+| `type = "socks4"` in a profile's proxy | Refused the file | Reads it, with no password | As SpelaionDB |
+| `kubernetes.resource`, `mask_columns`, `masking.always` | Any text | Checked | Checked |
+| A team folder's keychain entries | `repo:<root>/…` | `repo:<root>//…` (its ADR-113) | As SpelaionDB. `older_name` gives the old one when only that folder can have written it |
+| `${env:ProgramFiles(x86)}` | Refused: not a valid name | Reads it | Read: any name the system can have |
+| `${user.a b}` | Refused | Reads it if `[vars]` has it | Refused, as its own editor does |
+| A value left empty in `[vars]` | As if missing | Empty text | Given as it is: the product decides |
+| `cmd:` and `op://` past a time limit | Waited for ever | Stopped at 30 seconds, with all they started | As SpelaionDB |
+| A program's error output | Kept apart | In the message | Kept apart |
+| Snapshots | From 1, values as TOML | From 0, plain text | Both: `SnapshotStyle`. A product keeps its own |
+| Folders starting with `.` under `tunnels/`, and links to folders | Skipped | Read | Skipped |
+| A folder's path that is not valid text | Written with `�` | The same | Refused: two folders could share a name |
+
+A product that moves here checks the rows where its column and the last one differ.

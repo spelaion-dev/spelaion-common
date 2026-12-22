@@ -1,0 +1,18 @@
+# Every setting of a type, in the person's own file.
+schema_version = 1
+
+[types.prod]
+name = "Live"               # what the badge says
+tone = "red"
+description = "Money moves here"
+confirm_execution = true
+confirm_data_changes = true
+close_idle_after = 600
+close_idle_transaction_after = 120
+manual_commit = true
+smart_commit = true
+confirm_agent_writes = true
+mask_columns = ["*.iban", "customers.email"]
+waive_confirm_data_changes = true
+waive_confirm_execution = true
+waive_smart_commit = true

@@ -1,0 +1,7 @@
+schema_version = 1
+
+[kubernetes]
+context = "kind-test"
+namespace = "data"
+kubeconfig = "k8s/kubeconfig"
+kubectl = "/opt/bin/kubectl"

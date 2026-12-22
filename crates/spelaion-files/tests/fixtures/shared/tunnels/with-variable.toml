@@ -1,0 +1,6 @@
+schema_version = 1
+
+[[hops]]
+host = "bastion.internal"
+user = "${user.ssh_user}"
+auth = ["agent"]

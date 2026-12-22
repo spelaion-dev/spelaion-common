@@ -1,0 +1,25 @@
+# The EU bastions, shared with the database team.
+schema_version = 1
+keepalive_interval = 0
+keepalive_count = 5
+connect_timeout = 20
+
+[proxy]
+type = "http"
+host = "proxy.corp.example"
+port = 3128
+user = "ana"
+password = { secret = "keychain" }
+
+[[hops]]
+host = "bastion1.example.com"   # the way in
+port = 2222
+user = "${user.name}"
+auth = ["agent", "key", "password", "keyboard-interactive"]
+identity_file = "~/.ssh/id_ed25519"
+password = { secret = "keychain:bastions" }
+
+# Only from the first one.
+[[hops]]
+host = "bastion2.internal"
+user = "${user.name}"
