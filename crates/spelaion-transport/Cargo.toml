@@ -1,0 +1,76 @@
+[package]
+name = "spelaion-transport"
+description = "Spelaion transport: a chain of hops to a target, as an SSH connection or a byte stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# PuTTY's key files, version 3 (SSH-265): Argon2id derives the key, the IV and the MAC key.
+# Already in the lockfile, through the core (ADR-023) and the key library's PPK reader.
+argon2 = "0.6"
+async-trait.workspace = true
+data-encoding = "2"
+# The comment proposed for a new key, `user@host` of this machine (SSH-265). Already in the
+# lockfile, through the desktop's window library.
+gethostname = "1"
+# A key's MD5 fingerprint, for servers that still show one (SSH-265); russh uses the same crate.
+md5 = "0.8"
+ring = "0.17"
+# ring instead of aws-lc-rs (the default), which needs CMake and NASM on Windows. Since 0.66
+# every algorithm past Ed25519, Curve25519 and ChaCha20-Poly1305 is a feature of its own, so
+# each one route.rs offers is named here; one left out stops the build, since russh then has
+# no constant for its name. The post-quantum key exchanges (AUTH-10): `kex-mlkem`
+# (mlkem768x25519-sha256), `kex-sntrup` (sntrup761x25519-sha512, both names) and
+# `kex-mlkem-nistp` (mlkem768nistp256-sha256, mlkem1024nistp384-sha384). The classical ones:
+# `kex-ecdh`, `kex-dh`. AES-GCM and AES-CTR; HMAC-SHA1 and the SHA-1 exchanges (`hash-sha1`).
+# Keys: RSA, ECDSA, and keys with a passphrase (`key-encryption`, OpenSSH, PKCS#8 and PuTTY's).
+# The post-quantum hybrid host keys (ADR-029): `key-mldsa`, of which only `ssh-mldsa44-ed25519`
+# is asked for or read (`hostkeys::reads`); `ssh-mldsa87-p384` is in no OpenSSH release yet.
+# For the server's `legacy_algorithms` switch (ADR-019): AES-CBC and 3des-cbc.
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "kex-mlkem",
+    "kex-sntrup",
+    "kex-mlkem-nistp",
+    "kex-ecdh",
+    "kex-dh",
+    "hash-sha1",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+    "cipher-aes-cbc",
+    "cipher-3des",
+    "key-rsa",
+    "key-ecdsa",
+    "key-encryption",
+    "key-mldsa",
+] }
+thiserror.workspace = true
+zeroize = "1"
+tokio = { workspace = true, features = ["net", "process", "io-util", "time", "sync", "rt", "macros"] }
+
+# A hop's command and everything it starts end with the route (SSH-30): on Unix the command
+# leads its own process group, which is killed whole; on Windows it runs in a job object that
+# kills every process in it when closed.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2"
+
+[dev-dependencies]
+futures-util = "0.3"
+# Only to check that `Secret` cannot be serialized.
+serde.workspace = true
+# The addresses of testing/docker, or a loud skip. It depends on nothing.
+spelaion-testing.workspace = true
+# A folder of its own for each test of the known hosts page (src/known_hosts_page.rs).
+tempfile.workspace = true
+# test-util: the timing tests of src/route.rs run on tokio's paused clock, not the wall clock.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

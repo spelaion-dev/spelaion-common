@@ -7,7 +7,7 @@ The code that the three Spelaion products share:
 
 | Crate | Holds | State |
 |---|---|---|
-| `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Not here yet |
+| `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Here |
 | `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Not here yet |
 
 What goes in each crate, what stays in the products and why:
@@ -41,6 +41,14 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 
 | Here | From | Commit |
 |---|---|---|
+| `crates/spelaion-transport` | SpelaionSSH, `crates/spelaion-transport` | `a854f14ca4d1128aed6a4d640e5314732667dd73` |
+| `docs/transport.md` | SpelaionSSH, `docs/agent-map/transport.md` | the same |
+| `testing/support`, `testing/docker` | SpelaionSSH, the same folders | the same |
+
+The transport's code is unchanged; only comments that pointed at SpelaionSSH's documents and the
+name of the tests' support crate (`spelaion-testing`, was `spelaionssh-testing`) differ. The test
+servers came without the hosts for containers and Kubernetes, which only SpelaionSSH's core uses.
+`Cargo.lock` started from SpelaionSSH's, so the versions are the ones its tests passed with.
 
 ## Which products still hold a copy
 From the first tag, shared code changes here, and the old copies receive fixes only.

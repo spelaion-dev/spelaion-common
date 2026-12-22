@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "testing/support"]
 
 # One version for the whole repository, the one its tag names (`vX.Y.Z`).
 [workspace.package]
@@ -9,6 +9,15 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/spelaion-dev/spelaion-common"
 publish = false
+
+[workspace.dependencies]
+spelaion-testing = { path = "testing/support" }
+
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -21,3 +30,27 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Making keys in tests: an RSA 4096 key, bcrypt's rounds and Argon2's passes take minutes
+# unoptimized, and seconds optimized. A product that makes keys in its own tests needs the same:
+# Cargo reads profiles only from the workspace being built.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.bcrypt-pbkdf]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3

@@ -12,9 +12,6 @@
 # is added here and to that list, gated on `changes` like the others; the protection itself
 # never changes (`.github/branch-protection/`).
 #
-# Not here yet, because there is nothing to check: the tests against real servers, which arrive
-# with the transport.
-#
 # Versions: actions are pinned to a commit (the comment names the release), and Rust to a
 # version, so a run only changes when this file does. They are the ones the products
 # pin: bump them together.
@@ -130,6 +127,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # PuTTY's puttygen, which the key generator's tests read every .ppk with
+      # (spelaion-transport's keygen.rs). They fail on a Linux runner without it.
+      - name: Install puttygen (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: 1.99.1
@@ -140,6 +144,63 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # ── Tests against real servers ───────────────────────────────────────────────────────────
+  # Starts `testing/docker` and runs the whole workspace's tests with its variables. Windows
+  # and macOS runners do not run Linux containers, so it is Linux only, and the same tests are
+  # skipped in the "Rust" jobs above (skipped does not count as tested). Here none may be
+  # skipped: SPELAION_TEST_REQUIRE turns a missing variable into a failing test.
+  servers:
+    name: Tests against real servers · Linux
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build testing/docker
+        run: docker compose -f testing/docker/compose.yaml build
+      # PuTTY's puttygen, which the key generator's tests read every .ppk with
+      # (spelaion-transport's keygen.rs). They fail on a Linux runner without it.
+      - name: Install puttygen
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build the tests
+        run: cargo test --workspace --locked --no-run
+      - name: Start testing/docker
+        run: docker compose -f testing/docker/compose.yaml up -d --wait --wait-timeout 300
+      # Not CARGO_, RUST_ or CC_ variables, so rust-cache's key does not change.
+      - name: Load its variables, and require every test to run
+        shell: bash
+        run: |
+          cat testing/docker/test.env >> "$GITHUB_ENV"
+          echo "SPELAION_TEST_REQUIRE=1" >> "$GITHUB_ENV"
+      # The agent tests: an ssh-agent of this job's own, holding testing/docker's agent key (the
+      # tests add and remove their own keys through the agent protocol). It lives until the job
+      # ends.
+      - name: Start an SSH agent for the agent tests
+        shell: bash
+        run: |
+          eval "$(ssh-agent -s)"
+          ssh-add testing/docker/keys/id_agent
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          echo "SPELAION_TEST_SSH_AGENT=1" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked
+      - name: The servers' state and logs
+        if: failure()
+        run: |
+          docker compose -f testing/docker/compose.yaml ps -a
+          docker compose -f testing/docker/compose.yaml logs --no-color
 
   deny:
     name: Licenses, advisories, bans and sources
@@ -163,7 +224,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, fmt, rust, deny]
+    needs: [changes, fmt, rust, servers, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
