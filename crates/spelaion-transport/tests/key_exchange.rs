@@ -1,0 +1,225 @@
+//! Which key exchange a connection agrees, and whether it says it is post-quantum (AUTH-10).
+//!
+//! Against testing/docker (its README): the target as it is (OpenSSH 10, whose first choice is
+//! `mlkem768x25519-sha256`), the same server offering only `sntrup761x25519-sha512` (as
+//! OpenSSH 9.0 to 9.8, which have no ML-KEM) and only `curve25519-sha256` (classical). OpenSSH
+//! has neither NIST hybrid nor offers the older sntrup name alone in testing/docker, so those
+//! are tried against an SSH server of this test's own that offers only that one exchange.
+//! Without testing/docker's variables those tests say they were skipped, and skipped is not
+//! tested.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::keys::PrivateKey;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::server::Auth;
+use spelaion_testing as env;
+use spelaion_transport::{
+    Algorithms, AuthMethod, HopSpec, KnownHosts, LogEvent, NonInteractive, RouteSpec, Secret,
+    connect_logged,
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// A folder of its own for one test's `known_hosts` files, removed at the end.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("spelaion-kex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// Known hosts that trust `user_file` and write learned keys nowhere that matters.
+    fn known(&self, user_file: &Path) -> KnownHosts {
+        KnownHosts {
+            team_files: Vec::new(),
+            user_file: Some(user_file.to_path_buf()),
+            app_file: self.0.join("app_known_hosts"),
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Connects along `route` and gives what the last hop agreed, and the connection log's line
+/// for it.
+async fn agreed(route: &RouteSpec, known: &KnownHosts) -> (Algorithms, String) {
+    let told: Arc<Mutex<Vec<LogEvent>>> = Arc::default();
+    let sink = {
+        let told = told.clone();
+        move |event| told.lock().unwrap().push(event)
+    };
+    let connection = tokio::time::timeout(
+        LIMIT,
+        connect_logged(route, known, Arc::new(NonInteractive), |_| {}, sink),
+    )
+    .await
+    .expect("connects in time")
+    .unwrap_or_else(|e| panic!("connects to {}: {e}", route.hops[0].port));
+    let algorithms = connection.algorithms().expect("a key exchange was made");
+    connection.close().await;
+    let line = told
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| matches!(event, LogEvent::Negotiated { .. }))
+        .expect("the key exchange is in the log")
+        .to_string();
+    (algorithms, line)
+}
+
+/// testing/docker's target at `var`, with the client key, its host key pinned by
+/// testing/docker's `known_hosts`.
+fn docker_route(var: &str) -> Option<(RouteSpec, PathBuf)> {
+    let addr = env::address(var)?;
+    let keys = env::keys()?;
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let route = RouteSpec {
+        hops: vec![HopSpec {
+            host: host.into(),
+            port: port.parse().expect("port"),
+            user: env::SSH_USER.into(),
+            auth: vec![AuthMethod::Key],
+            identity_file: Some(keys.join("id_ed25519")),
+            password: None,
+            command: None,
+            certificate: None,
+        }],
+        ..Default::default()
+    };
+    Some((route, keys.join("known_hosts")))
+}
+
+fn assert_post_quantum(algorithms: &Algorithms, line: &str, kex: &str) {
+    assert_eq!(algorithms.kex, kex, "{algorithms:?}");
+    assert!(algorithms.post_quantum_key_exchange(), "{algorithms:?}");
+    assert!(algorithms.legacy().is_empty(), "{algorithms:?}");
+    assert!(
+        line.contains(&format!("key exchange {kex},"))
+            && line.ends_with("(post-quantum key exchange)"),
+        "{line}"
+    );
+}
+
+/// The target as it is offers OpenSSH 10's default: the first in this app's order.
+#[tokio::test]
+async fn a_current_openssh_agrees_ml_kem_with_x25519() {
+    let Some((route, known_hosts)) = docker_route(env::SSH_TARGET) else {
+        return;
+    };
+    let dir = Dir::new("mlkem");
+    let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+    assert_post_quantum(&algorithms, &line, "mlkem768x25519-sha256");
+}
+
+/// A server whose only post-quantum exchange is sntrup761 (OpenSSH 9.0 to 9.8) gets it, not a
+/// classical one, and the connection says it is post-quantum.
+#[tokio::test]
+async fn an_openssh_9_server_agrees_sntrup761() {
+    let Some((route, known_hosts)) = docker_route(env::SSH_SNTRUP) else {
+        return;
+    };
+    let dir = Dir::new("sntrup");
+    let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+    assert_post_quantum(&algorithms, &line, "sntrup761x25519-sha512");
+}
+
+/// A server with no post-quantum exchange connects as before, and the connection says its
+/// exchange is not post-quantum.
+#[tokio::test]
+async fn a_server_with_no_post_quantum_exchange_still_connects() {
+    let Some((route, known_hosts)) = docker_route(env::SSH_CLASSICAL_KEX) else {
+        return;
+    };
+    let dir = Dir::new("classical");
+    let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+    assert_eq!(algorithms.kex, "curve25519-sha256", "{algorithms:?}");
+    assert!(!algorithms.post_quantum_key_exchange(), "{algorithms:?}");
+    assert!(algorithms.legacy().is_empty(), "{algorithms:?}");
+    assert!(line.ends_with("(key exchange not post-quantum)"), "{line}");
+}
+
+// --- The exchanges OpenSSH does not have, against a server of this test's own --------------
+
+/// Lets anyone in with a password: what is tried here is the key exchange.
+#[derive(Clone)]
+struct Open;
+
+impl russh::server::Handler for Open {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+}
+
+/// A russh server on this machine that offers only the key exchange `kex`, and the
+/// `known_hosts` line that pins its host key, written in `dir`.
+async fn server_offering(kex: russh::kex::Name, dir: &Dir) -> (u16, PathBuf) {
+    let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host_key.clone()],
+        preferred: russh::Preferred {
+            kex: vec![kex].into(),
+            ..russh::Preferred::DEFAULT
+        },
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, socket, Open).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    let public = host_key.public_key().to_openssh().unwrap();
+    let public: Vec<&str> = public.split_whitespace().take(2).collect();
+    let file = dir.0.join(format!("known_hosts_{port}"));
+    std::fs::write(&file, format!("[127.0.0.1]:{port} {}\n", public.join(" "))).unwrap();
+    (port, file)
+}
+
+/// Each post-quantum exchange this app offers that testing/docker's OpenSSH does not offer on
+/// its own is agreed with a server that offers only it, and said to be post-quantum.
+#[tokio::test]
+async fn every_post_quantum_exchange_openssh_lacks_is_agreed_on_its_own() {
+    let dir = Dir::new("own");
+    for kex in [
+        russh::kex::SNTRUP761X25519_SHA512_OPENSSH,
+        russh::kex::MLKEM768NISTP256_SHA256,
+        russh::kex::MLKEM1024NISTP384_SHA384,
+    ] {
+        let (port, known_hosts) = server_offering(kex, &dir).await;
+        let route = RouteSpec {
+            hops: vec![HopSpec {
+                host: "127.0.0.1".into(),
+                port,
+                user: "someone".into(),
+                auth: vec![AuthMethod::Password],
+                identity_file: None,
+                password: Some(Secret::new("anything")),
+                command: None,
+                certificate: None,
+            }],
+            ..Default::default()
+        };
+        let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+        assert_post_quantum(&algorithms, &line, kex.as_ref());
+    }
+}

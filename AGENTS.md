@@ -9,6 +9,7 @@ only reviewer. A mistake here reaches three products.
   what belongs here, what stays in each product, versions and who approves. ADRs rule: if a
   change contradicts it, do not make it; propose an ADR that supersedes it.
 - `README.md` says where each file came from and which products still hold a copy.
+- For the transport, read `docs/transport.md`.
 - Everything in the repository is in English: code, comments, docs, tests and commit messages.
 
 ## Branches
@@ -56,7 +57,8 @@ Several people and agents work at the same time: nobody pushes to `dev` or `main
 
 ## Before calling something done
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
-- `cargo test --workspace`. A test that was skipped does **not** count as tested.
+- `cargo test --workspace`, with `testing/docker` up and its variables loaded (its README). A
+  test that was skipped does **not** count as tested.
 - `cargo deny check` if dependencies change.
 - A change to a security barrier has tests that try to get around it.
 - If something could not be tested, say so in the pull request.

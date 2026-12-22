@@ -1,0 +1,228 @@
+# The servers the tests run against (see README.md).
+#
+#   host ──24221──► bastion1 ──(mid)──► bastion2 ──(inner)──► target:22
+#                                       bastion2:2200, :2201 (an old server's MACs)
+#                                       bastion2:2210-2217 (only legacy algorithms)
+#                                                             target-nosftp:22
+#                                                             telnet:23
+#   host ──24222──► target           (directly, for a route with no hops)
+#   host ──24225──► target:2230      (only sntrup761x25519-sha512, post-quantum)
+#   host ──24226──► target:2231      (only curve25519-sha256, classical)
+#   host ──24223──► target-nosftp
+#   host ──24230──► telnet
+#   host ──24240──► knock            (only after knocking 24241/tcp, 24242/udp, 24243/tcp)
+#   host ──24280──► proxy (SOCKS5) ──► bastion2, target, target-nosftp, telnet (by name)
+#   host ──24281──► proxy (HTTP CONNECT) ──► the same
+#   host ──24282, 24283──► the same two proxies without authentication
+#   host ──24284──► SOCKS4/SOCKS4a (OpenSSH's dynamic forward, through target)
+#   host ──24270──► hybrid           (OpenSSH 10.6: only a post-quantum hybrid host key, ADR-029)
+#   host ──24271──► hybrid:2222      (the same server with its hybrid and a classical host key)
+#   host ──24272──► hybrid:2223      (the same server with only its classical host key)
+#
+# Each hop only sees the next one: "bastion2" does not resolve from the host, and "target"
+# does not resolve from bastion1. The bastions give no shell, only `direct-tcpip`.
+# The `keys` service generates the client keys and the servers' host keys into ./keys (ignored
+# by git) on the first `up`, and keeps them afterwards.
+#
+#   docker compose up -d --build --wait
+#
+# The ports above are the default ones. SPELAION_TESTENV_PORTS, three digits, replaces their
+# first three ("242"): with 251, bastion1 is 127.0.0.1:25121 and the target 127.0.0.1:25122.
+# The products' own environments use the same default ports: README.md, "Beside another
+# environment".
+name: spelaion-common-testing
+
+x-server: &server
+  build: ./server
+  # A ceiling, not a reservation. The transfers tests write a few hundred megabytes to the
+  # target while other tests use it; under 64m the page cache filled the container's memory
+  # on CI's runners and the kernel killed a connection's sshd mid-upload (SSH-189).
+  mem_limit: 512m
+  depends_on:
+    keys:
+      condition: service_completed_successfully
+  # The whole folder: a file mounted before `keys` has made it would become a directory.
+  volumes:
+    - ./keys:/keys:ro
+  healthcheck: &ssh-healthcheck
+    test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+    interval: 1s
+    retries: 60
+
+services:
+  # Runs once on every `up`: makes what is missing in ./keys and changes nothing else.
+  keys:
+    build: ./server
+    network_mode: none
+    volumes:
+      - .:/work
+      # The public halves of the transport's PuTTY test keys, which authorized_keys lets in.
+      - ../../crates/spelaion-transport/tests/fixtures/ppk:/ppk:ro
+    # The host's ports, for the names known_hosts gives the servers ([127.0.0.1]:24221...).
+    environment:
+      PORTS: ${SPELAION_TESTENV_PORTS:-242}
+    command: ["/bin/sh", "/work/gen-keys.sh"]
+
+  # Host keys of three types (ed25519, ECDSA P-256, RSA); a default client is shown ed25519.
+  bastion1:
+    <<: *server
+    environment:
+      ROLE: bastion
+      HOSTKEY: bastion1
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}21:22"
+    networks: [public, mid]
+
+  # Also two listeners shaped like an old server, reached from bastion1 or the proxies: 2200
+  # offers only hmac-sha1 and hmac-md5, 2201 only hmac-md5 (AES-CTR ciphers, so a MAC is needed).
+  bastion2:
+    <<: *server
+    environment:
+      ROLE: bastion
+      HOSTKEY: bastion2
+      OLD_MACS: "1"
+      LEGACY: "1"
+    networks: [mid, inner]
+    healthcheck:
+      <<: *ssh-healthcheck
+      test: ["CMD-SHELL", "for p in 22 2200 2201 2210 2211 2212 2213 2214 2215 2216 2217; do nc -z 127.0.0.1 $$p || exit 1; done"]
+
+  # A server with a shell, the SFTP subsystem, password authentication and an echo service on
+  # its own 127.0.0.1:7777, for forwards.
+  target:
+    <<: *server
+    environment:
+      ROLE: target
+      HOSTKEY: target
+    # A team's shared folder on a filesystem of its own: setgid, and its group ("team", which
+    # "spelaion" is in) may write in it.
+    tmpfs:
+      - /srv/team:mode=2775,gid=4242
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}22:22"
+      # The same server with MaxSessions 1.
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}24:2222"
+      # The same server with one key exchange: sntrup761x25519-sha512 only, curve25519-sha256 only.
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}25:2230"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}26:2231"
+    networks: [inner, direct]
+    healthcheck:
+      <<: *ssh-healthcheck
+      test: ["CMD-SHELL", "for p in 22 2222 2230 2231; do nc -z 127.0.0.1 $$p || exit 1; done"]
+
+  # The same server without the SFTP subsystem. Its health check fails if sshd offers one.
+  target-nosftp:
+    <<: *server
+    environment:
+      ROLE: target-nosftp
+      HOSTKEY: target-nosftp
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}23:22"
+    networks: [inner, direct]
+    healthcheck:
+      <<: *ssh-healthcheck
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22 && ! /usr/sbin/sshd -T | grep -qi '^subsystem'"]
+
+  # The hybrid server's host keys (hybrid/gen-keys.sh), made by OpenSSH 10.6's ssh-keygen after
+  # `keys` has made the host authority that signs its certificate. Changes nothing else.
+  hybrid-keys:
+    build: ./hybrid
+    network_mode: none
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    volumes:
+      - .:/work
+    command: ["/bin/sh", "/etc/spelaion/gen-keys.sh"]
+
+  # OpenSSH 10.6 with a post-quantum hybrid host key, ssh-mldsa44-ed25519 (ADR-029): on 22 only
+  # that key, on 2222 that key and a classical one, on 2223 only the classical one. Its host
+  # certificate (classical authority) is shown only to a client that asks for one.
+  hybrid:
+    build: ./hybrid
+    mem_limit: 128m
+    depends_on:
+      hybrid-keys:
+        condition: service_completed_successfully
+    volumes:
+      - ./keys:/keys:ro
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}70:22"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}71:2222"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}72:2223"
+    networks: [direct]
+    healthcheck:
+      <<: *ssh-healthcheck
+      test: ["CMD-SHELL", "for p in 22 2222 2223; do nc -z 127.0.0.1 $$p || exit 1; done"]
+
+  # BusyBox telnetd with a login prompt (user "spelaion", password "spelaion-test").
+  telnet:
+    <<: *server
+    environment:
+      ROLE: telnet
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}30:23"
+    networks: [inner, direct]
+    healthcheck:
+      <<: *ssh-healthcheck
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 23"]
+
+  # A host whose SSH port opens only after a knock sequence: 24241/tcp, 24242/udp, 24243/tcp,
+  # in that order (ROUTE-7). Its port 22 is a gate that lets one connection through to sshd per
+  # sequence and closes any other before sshd sees it. The target's host key.
+  knock:
+    <<: *server
+    environment:
+      ROLE: knock
+      HOSTKEY: target
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}40:22"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}41:24241/tcp"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}42:24242/udp"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}43:24243/tcp"
+    networks: [direct]
+    healthcheck:
+      <<: *ssh-healthcheck
+      # No connection at all: one to port 22 or a knock port would knock or use up a sequence,
+      # and one to sshd would come from 127.0.0.1, where the gate's connections come from too.
+      test: ["CMD-SHELL", "pgrep -f 'sshd -D' >/dev/null && pgrep -f gate.sh >/dev/null"]
+
+  # SOCKS5 (Dante) and HTTP CONNECT (tinyproxy), both with a username and a password. They
+  # resolve names on their side and reach bastion2 and everything behind it.
+  proxy:
+    build: ./proxy
+    mem_limit: 64m
+    # Dante keeps the addresses it resolved, and a recreated server (an `up --build` after a
+    # change to server/) comes back with another one, sometimes one that is now another
+    # server's. `restart: true` restarts the proxy whenever Compose recreates or restarts one
+    # of the servers behind it, so it never reaches a server at a stale address.
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+      bastion2: { condition: service_healthy, restart: true }
+      target: { condition: service_healthy, restart: true }
+      target-nosftp: { condition: service_healthy, restart: true }
+      telnet: { condition: service_healthy, restart: true }
+    ports:
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}80:1080"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}81:3128"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}82:1081"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}83:3129"
+      - "127.0.0.1:${SPELAION_TESTENV_PORTS:-242}84:1082"
+    # The client key, for the SOCKS4 proxy's dynamic forward through the target (start.sh).
+    volumes:
+      - ./keys:/keys:ro
+    networks: [public, mid, inner]
+    healthcheck:
+      test: ["CMD-SHELL", "for p in 1080 1081 1082 3128 3129; do nc -z 127.0.0.1 $$p || exit 1; done"]
+      interval: 1s
+      retries: 60
+
+networks:
+  public: {}
+  mid:
+    internal: true
+  inner:
+    internal: true
+  # Docker does not publish ports of containers that are only on internal networks.
+  direct: {}
