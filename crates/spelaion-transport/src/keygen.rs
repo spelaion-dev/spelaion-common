@@ -474,7 +474,8 @@ pub struct MadeKey {
 
 // ----------------------------------------------------------------------------- files
 
-/// Writes `text` to `path`, which must not exist: readable by its owner alone on Unix.
+/// Writes `text` to `path`, which must not exist: readable by its owner alone on Unix. One
+/// that could not be written whole is removed.
 fn write_new(path: &Path, text: &[u8], private: bool) -> Result<(), KeyFileError> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -492,8 +493,18 @@ fn write_new(path: &Path, text: &[u8], private: bool) -> Result<(), KeyFileError
             io(path, &error)
         }
     })?;
-    file.write_all(text).map_err(|error| io(path, &error))?;
-    file.sync_all().map_err(|error| io(path, &error))
+    let written = file.write_all(text).and_then(|()| file.sync_all());
+    drop(file);
+    kept_if_ok(path, written.map_err(|error| io(path, &error)))
+}
+
+/// `result`, once `file`, which this call wrote, is removed when it is an error: a private key
+/// left behind may have no passphrase, and would be in the way of the next try.
+fn kept_if_ok(file: &Path, result: Result<(), KeyFileError>) -> Result<(), KeyFileError> {
+    if result.is_err() {
+        let _ = std::fs::remove_file(file);
+    }
+    result
 }
 
 /// `path` with `suffix` added to its name.
@@ -508,7 +519,7 @@ fn public_path(path: &Path) -> PathBuf {
 }
 
 /// Replaces `path` with `text`: written beside it, checked by `check`, and only then renamed
-/// over it. What was beside is removed when it does not pass.
+/// over it. What was beside is removed when it does not pass or cannot be renamed.
 fn replace(
     path: &Path,
     text: &[u8],
@@ -517,11 +528,9 @@ fn replace(
 ) -> Result<(), KeyFileError> {
     let beside = with_suffix(path, ".spelaion-new");
     write_new(&beside, text, private)?;
-    if let Err(error) = check(&beside) {
-        let _ = std::fs::remove_file(&beside);
-        return Err(error);
-    }
-    std::fs::rename(&beside, path).map_err(|error| io(path, &error))
+    let replaced = check(&beside)
+        .and_then(|()| std::fs::rename(&beside, path).map_err(|error| io(path, &error)));
+    kept_if_ok(&beside, replaced)
 }
 
 /// `key` in OpenSSH's format, encrypted with `passphrase` (bcrypt with `rounds`, AES-256-CTR, as
@@ -704,7 +713,7 @@ enum NewFile {
 /// each format it asks for: the OpenSSH private key at `path`, the PuTTY one at `path.ppk`,
 /// the OpenSSH public line at `path.pub` and the RFC 4716 one at `path.rfc4716.pub`. No file
 /// may exist: none is written then. Each file is read back before the next is written; when
-/// one fails, those this call wrote are removed.
+/// one fails, it and those this call wrote before are removed.
 pub fn generate(
     path: &Path,
     passphrase: Option<&Secret>,
@@ -779,6 +788,7 @@ pub fn generate(
     })
 }
 
+/// Writes one file of a new key and reads it back: it is removed when that fails.
 fn write_one(
     file: &Path,
     kind: NewFile,
@@ -795,18 +805,18 @@ fn write_one(
             let text =
                 openssh_text(key, passphrase, request.openssh_kdf.rounds).map_err(not_a_key)?;
             write_new(file, text.as_bytes(), true)?;
-            reads_back(file, passphrase, key)
+            kept_if_ok(file, reads_back(file, passphrase, key))
         }
         NewFile::Ppk => {
             let settings = request.ppk_kdf.settings(file)?;
             let text = ppk::ppk_text(key, passphrase, settings).map_err(not_a_key)?;
             write_new(file, text.as_bytes(), true)?;
-            reads_back(file, passphrase, key)
+            kept_if_ok(file, reads_back(file, passphrase, key))
         }
         NewFile::Public(format) => {
             let text = public_text(key.public_key(), format).map_err(not_a_key)?;
             write_new(file, text.as_bytes(), false)?;
-            public_reads_back(file, format, key.public_key())
+            kept_if_ok(file, public_reads_back(file, format, key.public_key()))
         }
     }
 }
@@ -1494,6 +1504,66 @@ mod tests {
         );
     }
 
+    /// A key that cannot be replaced (read-only on Windows, or open in another program) stays
+    /// as it was, and no second private key, perhaps with no passphrase, is left beside it.
+    #[test]
+    fn a_key_that_cannot_be_replaced_leaves_no_copy_beside_it() {
+        let dir = dir("not-replaced");
+        // A folder in its place: no system renames a file over one.
+        let path = dir.path().join("id");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), "mine").unwrap();
+        for _ in 0..2 {
+            // The second time too: nothing of the first is in the way.
+            assert!(matches!(
+                replace(&path, b"a private key", true, |_| Ok(())),
+                Err(KeyFileError::Io { .. })
+            ));
+            assert!(!with_suffix(&path, ".spelaion-new").exists());
+        }
+        assert!(path.join("inside").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_key_keeps_its_passphrase_and_leaves_no_copy() {
+        let dir = dir("read-only");
+        let path = dir.path().join("id");
+        let old = Secret::new("old-one");
+        let request = request(KeyKind::Ed25519, KeyFormats::default());
+        generate(&path, Some(&old), &request).unwrap();
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        let refused = change_passphrase(&path, Some(&old), None);
+        std::fs::set_permissions(&path, writable).unwrap();
+        assert!(matches!(refused, Err(KeyFileError::Io { .. })));
+        assert!(!with_suffix(&path, ".spelaion-new").exists());
+        assert!(read_private(&path, Some(&old)).is_ok(), "unchanged");
+        change_passphrase(&path, Some(&old), None).unwrap();
+    }
+
+    /// The file of a new key that does not read back is removed too, not only those before it.
+    #[test]
+    fn a_new_file_that_does_not_read_back_is_removed() {
+        let dir = dir("not-read-back");
+        let path = dir.path().join("id");
+        // Already encrypted, it is written so, and does not open with the passphrase given: none.
+        let key = random_key(KeyKind::Ed25519).unwrap();
+        let text = openssh_text(&key, Some(&Secret::new("another")), 2).unwrap();
+        let key = PrivateKey::from_openssh(&text).unwrap();
+        let request = request(KeyKind::Ed25519, KeyFormats::default());
+        assert!(write_one(&path, NewFile::OpenSsh, &key, None, &request).is_err());
+        assert!(!path.exists());
+        // One that was there is not ours to remove.
+        std::fs::write(&path, "mine").unwrap();
+        assert!(matches!(
+            write_one(&path, NewFile::OpenSsh, &key, None, &request),
+            Err(KeyFileError::Exists { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    }
     #[test]
     fn a_putty_key_keeps_its_format_when_its_passphrase_changes() {
         let dir = dir("change-ppk");

@@ -253,7 +253,7 @@ SSH-220), a comment (`default_comment` proposes `user@host`), the
 `PpkKdf` Argon2id memory/passes/parallelism, PuTTY's defaults, passes `None` timed to 100 ms as
 `puttygen` does). It checks first that none of the files exists, writes each new
 (`create_new`), reads each back (the key, its comment, its passphrase) and, if one fails,
-removes the files this call wrote. `load_key` reads OpenSSH, PuTTY, PEM or PKCS#8 into a
+removes it and the files this call wrote before. `load_key` reads OpenSSH, PuTTY, PEM or PKCS#8 into a
 `LoadedKey` (`KeyDescription`: `KeyType` "Ed25519"/"ECDSA P-384"/"RSA 3072", SHA-256 and
 `MD5:` fingerprints, randomart titled as `ssh-keygen` titles it, cut as it cuts it to 16
 characters (`[MLDSA44-ED25519`), public line, comment).
@@ -271,7 +271,9 @@ older), and the core's `tests/hybrid_user_key.rs` logs in with one.
 it holding the same key gets the new comment); `save_as_openssh` and `save_as_ppk` convert into
 a new file, encrypted only if the source was; `save_public_key` writes a public line as
 OpenSSH or RFC 4716. A file changed in place is written beside (`.spelaion-new`), read back,
-then renamed over it; nothing is deleted; a private file is `0600` on Unix. Keys come from
+then renamed over it; nothing is deleted but that new file when a step fails (the key is
+read-only or open in another program), since it is a private key too; a private file is `0600` on
+Unix. Keys come from
 `russh::keys::key::safe_rng()`. A passphrase is a `Secret` everywhere: errors carry paths,
 never it (a test checks every error's `Display` and `Debug`).
 `src/ppk.rs` writes PuTTY's v3 format by its spec: Argon2id over the passphrase gives the
