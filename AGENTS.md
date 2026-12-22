@@ -9,7 +9,7 @@ only reviewer. A mistake here reaches three products.
   what belongs here, what stays in each product, versions and who approves. ADRs rule: if a
   change contradicts it, do not make it; propose an ADR that supersedes it.
 - `README.md` says where each file came from and which products still hold a copy.
-- For the transport, read `docs/transport.md`.
+- For the transport, read `docs/transport.md`; for the shared files, `docs/files.md`.
 - Everything in the repository is in English: code, comments, docs, tests and commit messages.
 
 ## Branches

@@ -1,0 +1,14 @@
+# My values for the team's files.
+schema_version = 1
+
+[vars]
+db_user = "pablo"   # the database login
+region = "eu"
+
+# Tunnels take ports from this range.
+[tunnels]
+port_min = 40000
+port_max = 40100
+
+[masking]
+always = ["*.email", "*.ssn"]

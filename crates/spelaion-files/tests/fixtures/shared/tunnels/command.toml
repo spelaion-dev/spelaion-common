@@ -1,0 +1,6 @@
+schema_version = 1
+
+[[hops]]
+host = "bastion"
+user = "ops"
+command = "cloudflared access ssh --hostname %h"

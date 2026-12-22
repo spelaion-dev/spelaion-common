@@ -1,0 +1,7 @@
+schema_version = 1
+
+[proxy]
+type = "socks4"
+host = "proxy.corp.example"
+port = 1080
+user = "ana"

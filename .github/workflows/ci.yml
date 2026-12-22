@@ -129,11 +129,12 @@ jobs:
           persist-credentials: false
       # PuTTY's puttygen, which the key generator's tests read every .ppk with
       # (spelaion-transport's keygen.rs). They fail on a Linux runner without it.
-      - name: Install puttygen (Linux)
+      # And libdbus, which spelaion-files reaches the system keychain on Linux through.
+      - name: Install puttygen and libdbus (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: 1.99.1
@@ -164,10 +165,11 @@ jobs:
         run: docker compose -f testing/docker/compose.yaml build
       # PuTTY's puttygen, which the key generator's tests read every .ppk with
       # (spelaion-transport's keygen.rs). They fail on a Linux runner without it.
-      - name: Install puttygen
+      # And libdbus, which spelaion-files reaches the system keychain on Linux through.
+      - name: Install puttygen and libdbus
         run: |
           sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends putty-tools libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: 1.99.1

@@ -1,0 +1,6 @@
+schema_version = 1
+[ssm]
+target = "i-1"
+[[hops]]
+host = "localhost"
+user = "ec2-user"
