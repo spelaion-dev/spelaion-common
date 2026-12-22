@@ -202,6 +202,78 @@ fn every_refusal_of_a_profile_says_why_and_never_repeats_a_password() {
     }
 }
 
+/// A password in the wrong place: whatever the error says, in words or typed, it is not there.
+#[test]
+fn a_value_in_the_wrong_place_is_never_repeated() {
+    const HOP: &str = "[[hops]]\nhost = \"h\"\nuser = \"u\"\n";
+    let profiles = [
+        "proxy = \"http://me:hunter2@p:3128\"\n".to_owned(),
+        "hops = [\"u:hunter2@h\"]\n".into(),
+        "hops = \"u:hunter2@h\"\n".into(),
+        "ssm = \"hunter2\"\n".into(),
+        "kubernetes = \"hunter2\"\n".into(),
+        "[proxy]\ntype = \"hunter2\"\nhost = \"p\"\nport = 1\n".into(),
+        "[proxy]\ntype = \"http\"\nhost = \"p\"\nport = \"hunter2\"\n".into(),
+        "[proxy]\ntype = \"http\"\nhost = \"p\"\nport = 48151623\n".into(),
+        "[proxy]\ntype = \"http\"\nhost = 48151623\nport = 1\n".into(),
+        "[proxy]\ntype = \"http\"\nhost = 48151623.5\nport = 1\n".into(),
+        "[proxy]\ntype = { hunter2 = 1 }\nhost = \"p\"\nport = 1\n".into(),
+        "connect_timeout = \"hunter2, expected hunter2\"\n".into(),
+        format!("{HOP}auth = [\"hunter2\"]\n"),
+        format!("{HOP}auth = \"hunter2\"\n"),
+        format!("{HOP}password = [\"hunter2\"]\n"),
+        // Not TOML at all.
+        format!("{HOP}password = hunter2\n"),
+        format!("{HOP}password hunter2\n"),
+        format!("{HOP}password = \"hunter2\n"),
+        format!("{HOP}password = \"a\" hunter2\n"),
+        format!("{HOP}password = \"\\hunter2\"\n"),
+        format!("{HOP}password = 48151623hunter2\n"),
+    ];
+    let parsed = profiles.iter().map(|rest| {
+        let text = format!("schema_version = 1\n{rest}");
+        let problem = parse_profile(Path::new("x.toml"), &text).unwrap_err();
+        (text, problem)
+    });
+    let users = [
+        "[vars]\npin = 48151623\n",
+        "vars = \"hunter2\"\n",
+        "[vars]\nx = [\"hunter2\"]\n",
+        "[tunnels]\nport_min = \"hunter2\"\n",
+        "[masking]\nalways = \"hunter2\"\n",
+    ]
+    .map(|text| {
+        let problem = parse_user(Path::new("x.toml"), text).unwrap_err();
+        (text.to_owned(), problem)
+    });
+    let types = [
+        "types = \"hunter2\"\n",
+        "[types.prod]\ntone = \"hunter2\"\n",
+        "[types.prod]\nconfirm_execution = \"hunter2\"\n",
+        "[types.prod]\nclose_idle_after = -48151623\n",
+    ]
+    .map(|text| {
+        let problem = parse_types(Path::new("x.toml"), text, FileOf::Team).unwrap_err();
+        (text.to_owned(), problem)
+    });
+    for (text, problem) in parsed.chain(users).chain(types) {
+        // Both the words and the typed reason, which a product may show or log on its own.
+        let shown = format!("{problem} {problem:?} {}", problem.message);
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("48151623"),
+            "{text}: {shown}"
+        );
+        assert!(problem.line.is_some(), "it says where: {text}");
+    }
+    // What is left still tells the person what to do.
+    let problem = parse_profile(
+        Path::new("x.toml"),
+        "schema_version = 1\n[proxy]\ntype = \"hunter2\"\nhost = \"p\"\nport = 1\n",
+    )
+    .unwrap_err();
+    assert!(problem.message.contains("`socks5`"), "{problem}");
+}
+
 #[test]
 fn a_version_is_read_before_anything_else() {
     let parse = |text: &str| parse_profile(Path::new("x.toml"), text).unwrap_err();

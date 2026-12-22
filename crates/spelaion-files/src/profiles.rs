@@ -16,7 +16,7 @@ use crate::FileOf;
 use crate::atomic::NewFileMode;
 use crate::edit::{self, SaveError};
 use crate::problem::{FileProblem, ProblemKind, check_version};
-use crate::reference::SecretReference;
+use crate::reference::{SecretReference, shown_reference};
 
 /// The directory of `.spelaion/`, and of the personal folder, that holds the network profiles.
 pub const TUNNELS_DIR: &str = "tunnels";
@@ -154,8 +154,10 @@ pub enum AuthMethod {
 /// `password = { secret = "<reference>" }`: where a password is, never the password. The
 /// reference is kept as written; what it names is read when connecting.
 ///
-/// A password written as text is refused with a message that does not repeat it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// A password written as text is refused with a message that does not repeat it. One written in
+/// place of the reference loads, as any text does, and cannot be used; its `{:?}` and its
+/// snapshot ([`crate::trust::snapshot_of`]) hide it.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "toml::Value")]
 #[schemars(!try_from, deny_unknown_fields)]
 pub struct PasswordRef {
@@ -168,6 +170,15 @@ impl PasswordRef {
         Self {
             secret: secret.into(),
         }
+    }
+}
+
+/// The reference if it is one, never other text: it may be a password written by mistake.
+impl fmt::Debug for PasswordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordRef")
+            .field("secret", &shown_reference(&self.secret))
+            .finish()
     }
 }
 

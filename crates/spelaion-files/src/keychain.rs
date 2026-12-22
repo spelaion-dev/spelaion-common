@@ -62,13 +62,19 @@ pub fn remember(
     }
 }
 
-/// Forgets an entry. With no keychain there is nothing to forget, which is not an error.
-pub fn forget(keychain: &dyn Keychain, entry: &str) -> Result<(), KeychainError> {
-    if keychain.available() {
-        keychain.delete(entry)
-    } else {
-        Ok(())
+/// Forgets `entry` and the entry `older` it was named before, the same two [`read_or_move`]
+/// reads: one left behind would come back on the next read. Both are tried even if one fails,
+/// which is an error. With no keychain there is nothing to forget, which is not one.
+pub fn forget(
+    keychain: &dyn Keychain,
+    entry: &str,
+    older: Option<&str>,
+) -> Result<(), KeychainError> {
+    if !keychain.available() {
+        return Ok(());
     }
+    let before = older.map_or(Ok(()), |older| keychain.delete(older));
+    keychain.delete(entry).and(before)
 }
 
 /// Reads `entry` or, when there is none, the entry `older` it was named before
@@ -171,6 +177,8 @@ pub(crate) mod tests {
         pub entries: Mutex<BTreeMap<String, String>>,
         pub available: bool,
         pub keeps: bool,
+        /// An entry it refuses to delete.
+        pub stuck: Option<&'static str>,
     }
 
     impl Memory {
@@ -184,6 +192,7 @@ pub(crate) mod tests {
                 ),
                 available: true,
                 keeps: true,
+                stuck: None,
             }
         }
 
@@ -209,6 +218,12 @@ pub(crate) mod tests {
             Ok(())
         }
         fn delete(&self, entry: &str) -> Result<(), KeychainError> {
+            if self.stuck == Some(entry) {
+                return Err(KeychainError::Failed {
+                    entry: entry.to_owned(),
+                    message: "locked".into(),
+                });
+            }
             self.entries.lock().unwrap().remove(entry);
             Ok(())
         }
@@ -231,7 +246,7 @@ pub(crate) mod tests {
             remember(&keychain, "a", &secret),
             Err(KeychainError::Unavailable)
         );
-        assert_eq!(forget(&keychain, "a"), Ok(()));
+        assert_eq!(forget(&keychain, "a", None), Ok(()));
     }
 
     #[test]
@@ -259,6 +274,31 @@ pub(crate) mod tests {
         assert_eq!(read_or_move(&keychain, "new", None), Ok(None));
     }
 
+    /// Forgotten is forgotten: no later read brings it back from its older name.
+    #[test]
+    fn a_forgotten_secret_does_not_come_back_from_its_older_name() {
+        // Never moved, and saved anew while the older one was still there.
+        for entries in [
+            &[("old", "hunter2")][..],
+            &[("new", "a"), ("old", "hunter2")],
+        ] {
+            let keychain = Memory::with(entries);
+            assert_eq!(forget(&keychain, "new", Some("old")), Ok(()));
+            assert_eq!(read_or_move(&keychain, "new", Some("old")), Ok(None));
+            assert!(keychain.names().is_empty());
+        }
+        // One that cannot be deleted is told, and the other goes all the same.
+        for (stuck, other) in [("old", "new"), ("new", "old")] {
+            let mut keychain = Memory::with(&[("new", "a"), ("old", "b")]);
+            keychain.stuck = Some(stuck);
+            assert!(matches!(
+                forget(&keychain, "new", Some("old")),
+                Err(KeychainError::Failed { entry, .. }) if entry == stuck
+            ));
+            assert_eq!(keychain.names(), [stuck], "{other} was forgotten");
+        }
+    }
+
     #[test]
     fn bytes_that_are_not_text_are_never_told() {
         let error = failed(
@@ -283,9 +323,9 @@ pub(crate) mod tests {
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
         remember(&SystemKeychain, &entry, &secret).unwrap();
         let kept = SystemKeychain.get(&entry);
-        forget(&SystemKeychain, &entry).unwrap();
+        forget(&SystemKeychain, &entry, None).unwrap();
         assert_eq!(kept, Ok(Some(secret)));
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
-        assert_eq!(forget(&SystemKeychain, &entry), Ok(()));
+        assert_eq!(forget(&SystemKeychain, &entry, None), Ok(()));
     }
 }

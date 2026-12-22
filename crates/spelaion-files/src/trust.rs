@@ -2,12 +2,14 @@
 //! trusted it, compared with the item now, field by field.
 //!
 //! What is an item, which fields do not matter and the file the snapshots are kept in are each
-//! product's. A snapshot holds no secret, since a shared file holds none (a password is a
-//! reference).
+//! product's. A snapshot holds no secret: a shared file holds references, and what is written in
+//! place of one is not copied ([`snapshot_of`]).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+use crate::reference::shown_reference;
 
 /// One item's fields, as its file says them: `field` → its value.
 pub type Snapshot = BTreeMap<String, String>;
@@ -41,6 +43,16 @@ pub struct FieldChange {
 }
 
 /// The snapshot of `value`, leaving out the top-level fields in `skip` (a display name).
+///
+/// - **A table with nothing in it leaves nothing**, as in the files of trust there are, so its
+///   appearing or disappearing is not seen. Where that decides something, take a snapshot of
+///   each: an environment type with no setting on still limits the person's own waivers, so a
+///   snapshot of a whole `TypesFile` is not enough. One for each type is, or the product's own
+///   with every safeguard written even when off.
+/// - **A `{ secret = "…" }` that is not a reference is written as
+///   [`crate::reference::NOT_A_REFERENCE`]**: it may be a password written by mistake, and the
+///   file of trust would keep it. No such text can be used, so nothing is lost by not telling
+///   one from another.
 pub fn snapshot_of(
     value: &impl Serialize,
     skip: &[&str],
@@ -68,7 +80,14 @@ fn flatten(prefix: &str, value: toml::Value, style: SnapshotStyle, into: &mut Sn
         (SnapshotStyle::Toml | SnapshotStyle::Plain, _) => None,
     };
     match (value, first) {
-        (toml::Value::Table(table), _) => {
+        (toml::Value::Table(mut table), _) => {
+            // Only the exact form of a reference: in any other table, `secret` is a field like
+            // the rest, and hiding what it says would hide a change.
+            if table.len() == 1
+                && let Some(toml::Value::String(text)) = table.get_mut("secret")
+            {
+                *text = shown_reference(text).to_owned();
+            }
             for (key, value) in table {
                 flatten(&format!("{prefix}.{key}"), value, style, into);
             }
@@ -251,6 +270,60 @@ mod tests {
                 assert!(!found.is_empty(), "{from:?} -> {to:?} in {style:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_password_in_place_of_its_reference_is_not_kept() {
+        let snapshot = |secret: &str, style| {
+            let text = format!(
+                "schema_version = 1\n[[hops]]\nhost = \"h\"\nuser = \"u\"\npassword = {{ secret = \"{secret}\" }}\n"
+            );
+            let profile = crate::profiles::parse_profile(std::path::Path::new("x"), &text).unwrap();
+            assert!(!format!("{profile:?}").contains("hunter2"));
+            snapshot_of(&profile, &[], style).unwrap()
+        };
+        for style in [SnapshotStyle::Toml, SnapshotStyle::Plain] {
+            for secret in ["hunter2", "hunter2:x", "vault:hunter2", "env:"] {
+                let kept = snapshot(secret, style);
+                assert!(!format!("{kept:?}").contains("hunter2"), "{kept:?}");
+                // It becoming a reference that can be used is a change to review.
+                let used = snapshot("cmd:whoami", style);
+                assert_eq!(changes("x", Some(&kept), Some(&used)).len(), 1);
+            }
+            // One reference and another are always told apart.
+            assert_ne!(snapshot("env:A", style), snapshot("env:B", style));
+        }
+    }
+
+    /// `secret` beside other fields is not a reference: what it says is kept, so that a change
+    /// shows.
+    #[test]
+    fn only_the_form_of_a_reference_is_hidden() {
+        let value: toml::Value =
+            toml::from_str("secret = \"a\"\n[x]\nsecret = \"b\"\nother = 1\n").unwrap();
+        assert_eq!(
+            snapshot_of(&value, &[], SnapshotStyle::Plain).unwrap(),
+            Snapshot::from([
+                ("secret".into(), "a".into()),
+                ("x.secret".into(), "b".into()),
+                ("x.other".into(), "1".into()),
+            ])
+        );
+    }
+
+    /// The way `snapshot_of` says for types: a type with nothing on is seen to come and go.
+    #[test]
+    fn a_type_with_no_setting_is_seen_when_it_has_its_own_snapshot() {
+        let types = crate::types::parse_types(
+            std::path::Path::new("x"),
+            "[types.prod]\n",
+            crate::FileOf::Team,
+        )
+        .unwrap();
+        let prod = snapshot_of(&types.types["prod"], &[], SnapshotStyle::Toml).unwrap();
+        assert!(prod.is_empty());
+        assert_eq!(changes("types.prod", Some(&prod), None).len(), 1);
+        assert_eq!(changes("types.prod", None, Some(&prod)).len(), 1);
     }
 
     #[test]
