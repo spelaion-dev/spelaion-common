@@ -49,7 +49,6 @@ mod problems;
 mod proxy;
 mod rfc4716;
 mod route;
-mod secret;
 mod stream;
 mod x11;
 
@@ -84,7 +83,7 @@ pub use problems::{
     HopProblem, HostLineProblem, KeyProblem, LegacySwitch, NoCommonAlgorithm, RouteProblem,
 };
 pub use route::{ByteStream, Route};
-pub use secret::Secret;
+pub use spelaion_secret::Secret;
 pub use stream::{open_stream, open_stream_logged};
 pub use x11::X11Display;
 

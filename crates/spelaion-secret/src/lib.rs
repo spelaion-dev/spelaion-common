@@ -1,3 +1,8 @@
+//! [`Secret`]: the one type of a password or a passphrase in every Spelaion crate, which
+//! `spelaion-transport` and `spelaion-files` give as their own. A crate of its own, so that neither
+//! of the two depends on the other and what one reads is given to the other as it is, with no
+//! copy of the text in between.
+
 use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};

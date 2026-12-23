@@ -25,12 +25,13 @@ keyring-core = { version = "1", optional = true }
 # The JSON Schema of each file, generated from its Rust types.
 schemars = "1.1"
 serde.workspace = true
+spelaion-secret.workspace = true
 thiserror.workspace = true
 # Reading a file, with the line of each error.
 toml = { version = "1", features = ["preserve_order"] }
 # Writing one, keeping its comments and order.
 toml_edit = "0.25"
-# A secret's memory is overwritten when it is dropped.
+# What a secret's program printed is overwritten once it is read.
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]

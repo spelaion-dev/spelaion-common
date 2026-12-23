@@ -19,6 +19,7 @@ gethostname = "1"
 # A key's MD5 fingerprint, for servers that still show one (SSH-265); russh uses the same crate.
 md5 = "0.8"
 ring = "0.17"
+spelaion-secret.workspace = true
 # ring instead of aws-lc-rs (the default), which needs CMake and NASM on Windows. Since 0.66
 # every algorithm past Ed25519, Curve25519 and ChaCha20-Poly1305 is a feature of its own, so
 # each one route.rs offers is named here; one left out stops the build, since russh then has
@@ -49,6 +50,7 @@ russh = { version = "0.66", default-features = false, features = [
     "key-mldsa",
 ] }
 thiserror.workspace = true
+# A password in a request to a proxy is overwritten once it is sent.
 zeroize = "1"
 tokio = { workspace = true, features = ["net", "process", "io-util", "time", "sync", "rt", "macros"] }
 
@@ -63,8 +65,6 @@ win32job = "2"
 
 [dev-dependencies]
 futures-util = "0.3"
-# Only to check that `Secret` cannot be serialized.
-serde.workspace = true
 # The addresses of testing/docker, or a loud skip. It depends on nothing.
 spelaion-testing.workspace = true
 # A folder of its own for each test of the known hosts page (src/known_hosts_page.rs).
