@@ -245,14 +245,15 @@ impl Login {
     }
 }
 
-/// A SOCKS5 or HTTP proxy.
+/// A SOCKS5, SOCKS4 or HTTP proxy.
 #[derive(Debug, Clone)]
 pub struct ProxySpec {
     pub kind: ProxyKind,
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
-    /// Asked through [`Interaction`] when there is a user and no password.
+    /// Asked through [`Interaction`] when there is a user and no password, except for SOCKS4,
+    /// which has none.
     pub password: Option<Secret>,
 }
 
@@ -261,8 +262,8 @@ pub enum ProxyKind {
     /// SOCKS5; the proxy resolves the target's name.
     Socks5,
     /// SOCKS4, and SOCKS4a for a name, which the proxy resolves (ROUTE-8). A user id and no
-    /// password: a route that gives a SOCKS4 proxy a password is refused. Not yet a value of a
-    /// network profile (SpelaionDB's file; SDB-568).
+    /// password: a route that gives a SOCKS4 proxy a password is refused. It cannot reach an
+    /// IPv6 address.
     Socks4,
     /// HTTP `CONNECT`.
     Http,
