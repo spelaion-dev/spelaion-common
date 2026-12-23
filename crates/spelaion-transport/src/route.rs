@@ -1098,75 +1098,99 @@ impl Route {
     /// (or through the proxy alone) and closes it at once, within `timeout`. Nothing is sent
     /// to the target. The connection test's "reach the target" step (SpelaionDB's ADR-032).
     pub async fn probe(&self, target: &Target, timeout: Duration) -> Result<(), TransportError> {
-        self.lifecycle.usable()?;
-        let failed = |message: String, timed_out: bool| TransportError::Target {
-            host: target.host.clone(),
-            port: target.port,
-            message,
-            timed_out,
-        };
-        match &self.shape {
-            Shape::Proxy(proxy, _) => {
-                // Its password was asked when the route opened.
-                let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
-                crate::proxy::connect(proxy, &target.host, target.port, timeout, &ui).await?;
-                Ok(())
-            }
-            Shape::Hops { last, .. } => {
-                let open = last.channel_open_direct_tcpip(
-                    target.host.clone(),
-                    target.port.into(),
-                    "127.0.0.1",
-                    0,
-                );
-                match tokio::time::timeout(timeout, open).await {
-                    Ok(Ok(channel)) => {
-                        let _ = channel.close().await;
-                        Ok(())
-                    }
-                    Ok(Err(e)) => Err(failed(e.to_string(), false)),
-                    Err(_) => Err(failed(format!("no answer in {}", seconds(timeout)), true)),
-                }
-            }
-        }
+        self.stream_within(target, timeout).await.map(drop)
     }
 
     /// A byte stream to `target`: a `direct-tcpip` channel of the last session, or a
     /// connection through the proxy alone. Several streams share the route's sessions. This is
     /// what each connection to SpelaionDB's local port got, handed to the caller instead.
+    ///
+    /// A channel has no time limit, as OpenSSH's forwards have none: the last hop answers once it
+    /// has reached the target, or given up. One it opens once this future is dropped is closed.
     pub async fn stream(&self, target: &Target) -> Result<ByteStream, TransportError> {
         self.lifecycle.usable()?;
         match &self.shape {
-            Shape::Proxy(proxy, timeout) => {
-                // The password was asked when the route opened: nothing to ask here.
-                let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
-                let stream =
-                    crate::proxy::connect(proxy, &target.host, target.port, *timeout, &ui).await?;
-                Ok(ByteStream::new(stream))
-            }
+            Shape::Proxy(proxy, timeout) => through_proxy(proxy, target, *timeout).await,
+            Shape::Hops { last, .. } => self.open_channel(last, target).await,
+        }
+    }
+
+    /// [`Route::stream`], opened within `limit`.
+    pub(crate) async fn stream_within(
+        &self,
+        target: &Target,
+        limit: Duration,
+    ) -> Result<ByteStream, TransportError> {
+        self.lifecycle.usable()?;
+        match &self.shape {
+            Shape::Proxy(proxy, _) => through_proxy(proxy, target, limit).await,
             Shape::Hops { last, .. } => {
-                let channel = last
-                    .channel_open_direct_tcpip(
-                        target.host.clone(),
-                        target.port.into(),
-                        "127.0.0.1",
-                        0,
-                    )
-                    .await
-                    .map_err(|e| TransportError::Target {
-                        host: target.host.clone(),
-                        port: target.port,
-                        message: e.to_string(),
-                        timed_out: false,
-                    })?;
-                Ok(ByteStream::new(channel.into_stream()))
+                match tokio::time::timeout(limit, self.open_channel(last, target)).await {
+                    Ok(opened) => opened,
+                    Err(_) => {
+                        self.usable()?;
+                        Err(TransportError::Target {
+                            host: target.host.clone(),
+                            port: target.port,
+                            message: format!("no answer in {}", seconds(limit)),
+                            timed_out: true,
+                        })
+                    }
+                }
             }
         }
     }
 
+    /// A `direct-tcpip` channel of `session` to `target`, for as long as the server takes.
+    async fn open_channel(
+        &self,
+        session: &Arc<Handle<HopHandler>>,
+        target: &Target,
+    ) -> Result<ByteStream, TransportError> {
+        let session = session.clone();
+        let (host, port) = (target.host.clone(), target.port);
+        self.answer(async move {
+            let channel = session
+                .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                .await?;
+            Ok(ByteStream::new(channel.into_stream()))
+        })
+        .await
+        .map_err(|error| match self.usable() {
+            Err(down) => down,
+            Ok(()) => TransportError::Target {
+                host: target.host.clone(),
+                port: target.port,
+                message: error.to_string(),
+                timed_out: false,
+            },
+        })
+    }
+
+    /// The server's answer to `asked`, waited for in a task of its own, so it is always taken:
+    /// `russh` waits with no limit, and leaves what the server grants open there when whoever
+    /// asked stops waiting before it does. `asked` gives what closes itself when dropped, as it
+    /// is when nobody waits any more. The wait does not hold the route: it ends with it.
+    pub(crate) async fn answer<T: Send + 'static>(
+        &self,
+        asked: impl Future<Output = Result<T, russh::Error>> + Send + 'static,
+    ) -> Result<T, russh::Error> {
+        let mut state = self.state();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                got = asked => {
+                    let _ = answer.send(got);
+                }
+                _ = state.wait_for(|state| !matches!(state, ConnectionState::Up)) => {}
+            }
+        });
+        answered.await.unwrap_or(Err(russh::Error::Disconnect))
+    }
+
     /// The last hop's session: what a [`crate::Connection`] opens its channels on. `None` for
     /// a route that is only a proxy.
-    pub(crate) fn last_session(&self) -> Option<&Handle<HopHandler>> {
+    pub(crate) fn last_session(&self) -> Option<&Arc<Handle<HopHandler>>> {
         match &self.shape {
             Shape::Hops { last, .. } => Some(last),
             Shape::Proxy(..) => None,
@@ -1207,6 +1231,18 @@ impl Drop for Route {
         // The first hop's command and all it started are killed when `child` drops
         // (`HopProcess`); sessions close when their Handle is dropped.
     }
+}
+
+/// A connection to `target` through the proxy alone, within `limit`. The proxy's password was
+/// asked when the route opened: nothing is asked here.
+async fn through_proxy(
+    proxy: &ProxySpec,
+    target: &Target,
+    limit: Duration,
+) -> Result<ByteStream, TransportError> {
+    let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
+    let stream = crate::proxy::connect(proxy, &target.host, target.port, limit, &ui).await?;
+    Ok(ByteStream::new(stream))
 }
 
 /// What both kinds of stream are: readable and writable bytes.

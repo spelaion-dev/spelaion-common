@@ -15,7 +15,8 @@ use crate::{
 
 /// A byte stream to `target`: from the route's last hop; with no hops, through the proxy; with
 /// neither, a plain TCP connection. Every hop's key is checked as [`crate::connect`] checks it.
-/// The route lives as long as the stream: dropping the stream closes every hop.
+/// The route lives as long as the stream: dropping the stream closes every hop. Whichever way it
+/// goes, the target has the route's [`crate::ConnectOptions::connect_timeout`] to answer.
 pub async fn open_stream(
     route: &RouteSpec,
     known_hosts: &KnownHosts,
@@ -42,7 +43,9 @@ pub async fn open_stream_logged(
     }
     let opened =
         Route::connect_logged(route, known_hosts, interaction, &observer, Log::to(log)).await?;
-    let stream = opened.stream(target).await?;
+    let stream = opened
+        .stream_within(target, route.options.connect_timeout)
+        .await?;
     Ok(stream.keeping(Arc::new(opened)))
 }
 
