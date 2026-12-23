@@ -12,8 +12,8 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::server::{Auth, Handle, Session};
 use spelaion_testing as env;
 use spelaion_transport::{
-    AuthMethod, ByteStream, Connection, HopSpec, KnownHosts, NonInteractive, RemoteForward,
-    RouteSpec, Secret, connect,
+    AuthMethod, ByteStream, ConnectOptions, Connection, HopSpec, KnownHosts, NonInteractive,
+    RemoteForward, RouteSpec, Secret, connect,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -40,9 +40,15 @@ fn hop(host: &str, port: u16) -> HopSpec {
     }
 }
 
-async fn open(hop: HopSpec, known_hosts: PathBuf, dir: &Path) -> Connection {
+async fn open(
+    hop: HopSpec,
+    known_hosts: PathBuf,
+    dir: &Path,
+    options: ConnectOptions,
+) -> Connection {
     let route = RouteSpec {
         hops: vec![hop],
+        options,
         ..Default::default()
     };
     let known = KnownHosts {
@@ -62,6 +68,8 @@ async fn open(hop: HopSpec, known_hosts: PathBuf, dir: &Path) -> Connection {
 #[derive(Clone, Default)]
 struct Grants {
     cancelled: Arc<Mutex<Vec<(String, u32)>>>,
+    /// A cancel is answered once this can be taken: the server does nothing else until then.
+    answers: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl russh::server::Handler for Grants {
@@ -90,6 +98,7 @@ impl russh::server::Handler for Grants {
             .lock()
             .unwrap()
             .push((address.to_owned(), port));
+        drop(self.answers.lock().await);
         Ok(true)
     }
 }
@@ -102,6 +111,10 @@ struct Server {
 impl Server {
     /// Starts one, and a connection to it.
     async fn start(dir: &Path) -> (Self, Connection) {
+        Self::start_with(dir, ConnectOptions::default()).await
+    }
+
+    async fn start_with(dir: &Path, options: ConnectOptions) -> (Self, Connection) {
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -129,9 +142,19 @@ impl Server {
             let _ = sender.send(session.handle());
             let _ = session.await;
         });
-        let connection = open(hop("127.0.0.1", port), known_hosts, dir).await;
+        let connection = open(hop("127.0.0.1", port), known_hosts, dir, options).await;
         let handle = in_time("the server's session", handle).await.unwrap();
         (Self { handle, grants }, connection)
+    }
+
+    /// Waits until it was asked to cancel a forward.
+    async fn asked_to_cancel(&self) {
+        in_time("the cancel", async {
+            while self.grants.cancelled.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     /// Announces a connection to `address`:`port` that says `text`; `false` if it is refused.
@@ -208,12 +231,7 @@ async fn closing_a_forward_leaves_the_other_alone() {
     assert!(!server.announce("127.0.0.1", 8080, "too late").await);
     assert!(server.announce("10.0.0.5", 8080, "for the second").await);
     assert_eq!(next(&mut second).await, "for the second");
-    in_time("the cancel", async {
-        while server.grants.cancelled.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    server.asked_to_cancel().await;
     assert_eq!(
         *server.grants.cancelled.lock().unwrap(),
         [("127.0.0.1".to_owned(), 8080)]
@@ -223,6 +241,31 @@ async fn closing_a_forward_leaves_the_other_alone() {
     tokio::time::sleep(NOTHING).await;
     assert!(server.announce("127.0.0.1", 8080, "for the new one").await);
     assert_eq!(next(&mut again).await, "for the new one");
+    nothing(&mut second).await;
+    connection.close().await;
+}
+
+/// A server that does not answer the cancel in time may still be listening: what it announces for
+/// the closed forward is refused, never handed to the port's other one.
+#[tokio::test]
+async fn a_forward_whose_cancel_is_not_answered_goes_on_being_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = ConnectOptions {
+        connect_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let waits = options.connect_timeout + Duration::from_secs(1);
+    let (server, connection) = Server::start_with(dir.path(), options).await;
+    let first = connection.forward_remote("127.0.0.1", 8080).await.unwrap();
+    let mut second = connection.forward_remote("10.0.0.5", 8080).await.unwrap();
+    let unanswered = server.grants.answers.clone().lock_owned().await;
+    drop(first);
+    server.asked_to_cancel().await;
+    tokio::time::sleep(waits).await;
+    drop(unanswered);
+    assert!(!server.announce("127.0.0.1", 8080, "still there").await);
+    assert!(server.announce("10.0.0.5", 8080, "for the second").await);
+    assert_eq!(next(&mut second).await, "for the second");
     nothing(&mut second).await;
     connection.close().await;
 }
@@ -263,7 +306,13 @@ async fn openssh_forwards_on_one_port_reach_their_own() {
         password: None,
         ..hop(host, port.parse().expect("port"))
     };
-    let connection = open(hop, keys.join("known_hosts"), dir.path()).await;
+    let connection = open(
+        hop,
+        keys.join("known_hosts"),
+        dir.path(),
+        ConnectOptions::default(),
+    )
+    .await;
     // The server chooses the first one's port.
     let mut four = connection.forward_remote("127.0.0.1", 0).await.unwrap();
     let port = four.port();

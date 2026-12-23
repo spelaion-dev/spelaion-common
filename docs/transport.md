@@ -119,6 +119,25 @@ what was changed.
   transport never opens a second connection: the core asks first through
   `Interaction::confirm_another_connection`, whose default (and `NonInteractive`) is no, and
   every wrapper of an `Interaction` forwards it (ADR-021).
+- **Open a session channel only through `Connection::open_session`** (SSH-335). russh sends the
+  opening and waits with no limit, and when that wait is dropped it leaves the channel the server
+  confirms later open there. `Route::answer`, a task of its own, always takes the answer and
+  makes it a `SessionChannel`, which closes when nobody receives it; the caller waits
+  `connect_timeout` and gets `Timeout`. The task holds the last hop's session but not the
+  `Route`: it ends when the route does, so an unanswered opening does not keep a dropped
+  connection up.
+- **Whatever else asks the server for something goes through `Route::answer` too** (SSH-337),
+  giving a value that hands it back when dropped: `direct-tcpip` channels (a `ByteStream`) and
+  remote forwards (a `RemoteForward`: russh drops a late success, and the server would go on
+  listening). A forward's channel has no limit, as OpenSSH's has none (its `ConnectTimeout` is
+  for the connection alone); a Telnet stream and `probe` do (`Route::stream_within`). What a
+  `SessionChannel` asks is answered in order and carries no name, so at the limit the channel is
+  closed: a late answer would be taken for the next request's. `exec` has no limit there: its
+  callers put one around it, or use `exec_answered`, which has it (SSH-341). A remote forward
+  whose cancel is not answered in time stays in the route, closed: the server may be listening
+  still, and what it announces is refused, not handed to the port's other forward
+  (`tests/remote_forwards.rs`). `tests/unanswered.rs` has a server that answers when the test
+  says.
 - The `legacy_algorithms` switch (ADR-019) offers the route's **last hop alone** the legacy
   key exchanges and ciphers (`route.rs`, `LEGACY_KEX`, `LEGACY_CIPHERS`), after every modern
   one; a jump server never gets them. All seven work on `ring` (SSH-130, ADR-019's evidence;
