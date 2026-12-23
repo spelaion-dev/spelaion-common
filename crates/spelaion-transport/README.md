@@ -1,6 +1,6 @@
 # spelaion-transport
 
-A route in (an optional SOCKS5 or HTTP proxy, then SSH hops, each with its own user,
+A route in (an optional SOCKS or HTTP proxy, then SSH hops, each with its own user,
 authentication and host key), an authenticated SSH connection to its last hop, or a byte stream
 to a target behind it, out. It depends on no product. How to work in it is in
 [`docs/transport.md`](../../docs/transport.md).
@@ -55,9 +55,9 @@ Not from SpelaionDB, so not in the table below: nothing to take back there.
   test's own.
 - **SOCKS4 and SOCKS4a** (SSH-126, ROUTE-8): `ProxyKind::Socks4` and `proxy.rs`'s `socks4`
   (an IPv4 address as SOCKS4, a name as SOCKS4a; a user id, never a password, so nothing is
-  asked and a password given is refused). Not yet a network profile's value: SpelaionDB must
-  accept it first (SDB-568). **`tests/socks4.rs`**: testing/docker's SOCKS4 proxy alone, to a
-  name and to an address, and before one hop and two.
+  asked and a password given is refused). An IPv6 address, and a name or user id over 255
+  bytes, are refused before anything is sent, as SpelaionDB's copy does. **`tests/socks4.rs`**:
+  testing/docker's SOCKS4 proxy alone, to a name and to an address, and before one hop and two.
 - **A typed password for the hop's other connections** (SSH-186, ADR-025): `PasswordHop` and
   `Interaction::typed_password`, `typed_password_accepted` and `forget_typed_password`
   (`lib.rs`, default none and nothing kept; `route.rs`'s `Timed` forwards them), and
