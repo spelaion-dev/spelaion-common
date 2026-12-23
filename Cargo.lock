@@ -1912,6 +1912,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "spelaion-files",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

@@ -13,12 +13,17 @@ connections, servers or requests, and nothing here asks the person anything.
 | `vars` | `${user.<name>}`, `${env:<NAME>}` and `$$` |
 | `reference` | What `password = { secret = "…" }` names, and where that is read |
 | `keychain_names` | The name of each entry in the system keychain |
-| `keychain` | The system keychain, behind a trait |
-| `secret_programs` | `op` and `cmd:`, with a time limit |
-| `secret_reading` | A secret, read from where its reference says |
+| `keychain`\* | The system keychain, behind a trait |
+| `secret_programs`\* | `op` and `cmd:`, with a time limit |
+| `secret_reading`\* | A secret, read from where its reference says |
 | `trust` | Snapshots of an item, compared field by field |
 | `known_hosts` | The same for a team's `known_hosts`, entry by entry |
 | `atomic`, `edit` | Replacing a file whole; keeping its comments and order |
+
+\* Only with the feature `secrets`, off unless it is asked for: a crate that only reads the files
+cannot read a secret nor run a program. Cargo turns a feature on for every crate of one build, so a
+product that relies on this builds that crate alone in its CI (`cargo check -p …`), where using
+one of these modules is an error.
 
 ## What a caller must do
 - **Say whether a team folder may run a program** (`TeamPrograms`). There is no default.
