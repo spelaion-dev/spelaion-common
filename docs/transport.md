@@ -160,12 +160,14 @@ what was changed.
     authority signed its certificate: the negotiation is not the only barrier. The pin may
     be OpenSSH's, in the user's file;
   - **a known classical host**: the classical types, pinned first, exactly as before;
-  - **a new host**: the classical types. Not the hybrid one first until
-    `hostkeys::HYBRID_LINES_WRITTEN` (ADR-029 point 2: SpelaionDB reads the app's file and is
-    cut off a host by a hybrid line until a release of it verifies one); a hybrid key an
-    unknown host presents anyway is refused before the person is asked, never stored. When
-    SpelaionDB's item ships, turn the constant on and `a_new_host_*` in
-    `tests/hybrid_host_keys.rs` change with it.
+  - **a new host** (nothing pinned): the hybrid type first, the classical ones after
+    (SSH-283), so it is confirmed with its hybrid key and pinned by it. `learn` writes the same
+    three fields as for any key, `host key-type key`: SpelaionDB reads the app's file, hybrid
+    lines since its 0.21.0 (ADR-029 point 2), so add nothing to that line. russh asks for
+    certificates ahead of every plain key, so a host known only by its `@cert-authority` still
+    shows a classical certificate before a plain hybrid key it gained. A connection with nobody
+    to ask (an agent's) stores nothing. A known classical host does not gain a hybrid key here:
+    that is SSH-219.
   `HostInfo::post_quantum` tells the first-use question to say "post-quantum hybrid".
   `tests/hybrid_host_keys.rs` runs against testing/docker's `hybrid` server (OpenSSH 10.6).
 - **A `known_hosts` line of a key type this build does not read** (SSH-240): `ssh-mldsa87-p384`

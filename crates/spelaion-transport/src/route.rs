@@ -1318,7 +1318,7 @@ pub(crate) fn is_legacy(name: &str) -> bool {
 /// With `legacy` (the route's server with its switch on, ADR-019) the legacy key exchanges and
 /// ciphers follow the modern ones, so a server that offers anything better never gets them.
 fn preferred(types: &HostKeyTypes, legacy: bool) -> Preferred {
-    let key = host_key_order(types, hostkeys::HYBRID_LINES_WRITTEN);
+    let key = host_key_order(types);
     let (mut kex, mut cipher) = (KEX_ORDER.to_vec(), CIPHER_ORDER.to_vec());
     if legacy {
         // Before the extension names, which are announcements and never chosen.
@@ -1405,11 +1405,11 @@ fn handshake_failed(error: &russh::Error, switch: Switch) -> ConnectProblem {
 ///   no type in common, which blocks (`TransportError::HybridHostKeyMissing`);
 /// - a known host whose files pin only classical keys: the classical types, the pinned ones
 ///   first, exactly as before hybrid keys were read;
-/// - a host with nothing pinned: the classical types, or, once `new_hosts_hybrid_first`
-///   (`hostkeys::HYBRID_LINES_WRITTEN`), the hybrid type first and the classical ones after.
+/// - a host with nothing pinned: the hybrid type first and the classical ones after, so a new
+///   host is confirmed with its hybrid key, and pinned by it, when it has one.
 ///
 /// `ssh-mldsa87-p384` is never asked for (`hostkeys::reads`).
-fn host_key_order(types: &HostKeyTypes, new_hosts_hybrid_first: bool) -> Vec<Algorithm> {
+fn host_key_order(types: &HostKeyTypes) -> Vec<Algorithm> {
     let defaults = &Preferred::DEFAULT.key;
     let hybrid: Vec<Algorithm> = defaults
         .iter()
@@ -1425,7 +1425,7 @@ fn host_key_order(types: &HostKeyTypes, new_hosts_hybrid_first: bool) -> Vec<Alg
         return hybrid;
     }
     let classical = preferred_key_types(&types.pinned, &classical);
-    if types.pinned.is_empty() && new_hosts_hybrid_first {
+    if types.pinned.is_empty() {
         hybrid.into_iter().chain(classical).collect()
     } else {
         classical
@@ -1840,21 +1840,15 @@ mod tests {
 
     /// ADR-029's order: a pinned hybrid key is asked for alone, its certificate form too when
     /// an authority is trusted; a known classical host is asked as before; a new host is asked
-    /// for the hybrid type first only once hybrid lines may be written, which they may not yet.
-    /// `ssh-mldsa87-p384` is never asked for.
+    /// for the hybrid type first and the classical ones after. `ssh-mldsa87-p384` is never
+    /// asked for.
     #[test]
-    fn a_pinned_hybrid_key_is_asked_for_alone() {
+    fn a_pinned_hybrid_key_is_asked_for_alone_and_a_new_hosts_first() {
         let pinned = HostKeyTypes {
             pinned: vec![Algorithm::Ed25519, Algorithm::MlDsa44Ed25519],
             certificates: false,
             hybrid: hybrid_pin(),
         };
-        for new_hosts_first in [false, true] {
-            assert_eq!(
-                names(&host_key_order(&pinned, new_hosts_first)),
-                ["ssh-mldsa44-ed25519"]
-            );
-        }
         let offered = preferred(&pinned, false);
         assert_eq!(names(&offered.key), ["ssh-mldsa44-ed25519"]);
         assert!(offered.host_key_certificates.is_empty());
@@ -1881,27 +1875,31 @@ mod tests {
             certificates: false,
             hybrid: None,
         };
-        for new_hosts_first in [false, true] {
-            let order = host_key_order(&classical, new_hosts_first);
-            assert_eq!(order[0], P256);
-            assert_eq!(order.len(), CLASSICAL_HOST_KEY_TYPES.len());
-            assert!(!order.iter().any(hostkeys::is_hybrid));
-        }
+        let order = preferred(&classical, false).key;
+        assert_eq!(order[0], P256);
+        assert_eq!(order.len(), CLASSICAL_HOST_KEY_TYPES.len());
+        assert!(!order.iter().any(hostkeys::is_hybrid));
 
-        // A new host: the classical types today; the hybrid type first once it may be stored.
+        // A new host: the hybrid type first, then the classical ones in their order. With an
+        // authority trusted for it, its certificates in that order too, which russh asks for
+        // ahead of every plain key: a server with a classical certificate still shows it before
+        // a plain hybrid key it gained since.
         let new = HostKeyTypes::default();
-        assert_eq!(
-            names(&host_key_order(&new, false)),
-            CLASSICAL_HOST_KEY_TYPES
+        let hybrid_first: Vec<&str> = std::iter::once("ssh-mldsa44-ed25519")
+            .chain(CLASSICAL_HOST_KEY_TYPES)
+            .collect();
+        let offered = preferred(&new, false);
+        assert_eq!(names(&offered.key), hybrid_first);
+        assert!(offered.host_key_certificates.is_empty());
+        let with_authority = preferred(
+            &HostKeyTypes {
+                certificates: true,
+                ..Default::default()
+            },
+            false,
         );
-        assert_eq!(
-            names(&host_key_order(&new, true)),
-            std::iter::once("ssh-mldsa44-ed25519")
-                .chain(CLASSICAL_HOST_KEY_TYPES)
-                .collect::<Vec<_>>()
-        );
-        const { assert!(!hostkeys::HYBRID_LINES_WRITTEN) };
-        assert_eq!(names(&preferred(&new, false).key), CLASSICAL_HOST_KEY_TYPES);
+        assert_eq!(names(&with_authority.key), hybrid_first);
+        assert_eq!(names(&with_authority.host_key_certificates), hybrid_first);
 
         // russh knows ssh-mldsa87-p384; no hop ever asks for it.
         assert!(
@@ -1911,12 +1909,7 @@ mod tests {
                 .any(|algorithm| algorithm.as_str() == "ssh-mldsa87-p384")
         );
         for types in [&pinned, &classical, &new] {
-            for new_hosts_first in [false, true] {
-                assert!(
-                    !names(&host_key_order(types, new_hosts_first))
-                        .contains(&"ssh-mldsa87-p384".to_owned())
-                );
-            }
+            assert!(!names(&host_key_order(types)).contains(&"ssh-mldsa87-p384".to_owned()));
         }
     }
 
@@ -2109,9 +2102,10 @@ mod tests {
             assert!(!name.ends_with("-cbc"), "{name} is offered");
             assert!(!matches!(name, "none" | "clear"), "{name} is offered");
         }
-        // Host key types: russh's classical ones, as before hybrid keys were read (ADR-029: a new
-        // host is not asked for one until SpelaionDB reads hybrid lines); compression russh's.
-        assert_eq!(names(&offered.key), CLASSICAL_HOST_KEY_TYPES);
+        // Host key types of a new host: the hybrid one, then russh's classical ones (ADR-029);
+        // compression russh's.
+        assert_eq!(offered.key[0], Algorithm::MlDsa44Ed25519);
+        assert_eq!(names(&offered.key[1..]), CLASSICAL_HOST_KEY_TYPES);
         assert!(offered.host_key_certificates.is_empty());
         assert_eq!(
             strings(&offered.compression),
@@ -2210,6 +2204,7 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             [
+                "ssh-mldsa44-ed25519",
                 "ssh-ed25519",
                 "ecdsa-sha2-nistp256",
                 "ecdsa-sha2-nistp384",
