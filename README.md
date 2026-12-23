@@ -22,6 +22,9 @@ spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", 
 spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
 ```
 
+After `v0.1.0`, a crate that reads secrets asks for them: `features = ["secrets"]` in
+`spelaion-files` ([`docs/files.md`](docs/files.md)).
+
 The product's `deny.toml` allows this one address:
 
 ```toml
