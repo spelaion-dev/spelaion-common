@@ -1913,12 +1913,21 @@ dependencies = [
  "serde",
  "serde_json",
  "spelaion-files",
+ "spelaion-secret",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
  "win32job",
  "windows-native-keyring-store",
+ "zeroize",
+]
+
+[[package]]
+name = "spelaion-secret"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "zeroize",
 ]
 
@@ -1939,7 +1948,7 @@ dependencies = [
  "ring",
  "russh",
  "rustix",
- "serde",
+ "spelaion-secret",
  "spelaion-testing",
  "tempfile",
  "thiserror 2.0.21",

@@ -27,7 +27,6 @@ pub mod problem;
 pub mod profiles;
 pub mod reference;
 pub mod schemas;
-mod secret;
 #[cfg(feature = "secrets")]
 mod secret_process;
 #[cfg(feature = "secrets")]
@@ -40,7 +39,7 @@ pub mod user;
 pub mod vars;
 
 pub use problem::{FileProblem, ProblemKind, ProblemReason};
-pub use secret::Secret;
+pub use spelaion_secret::Secret;
 
 /// The `schema_version` of every shared file: what this version writes, and the newest it reads.
 pub const SCHEMA_VERSION: u32 = 1;

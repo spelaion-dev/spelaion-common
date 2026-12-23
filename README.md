@@ -8,6 +8,7 @@ The code that the three Spelaion products share:
 | Crate | Holds | State |
 |---|---|---|
 | `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Here |
+| `spelaion-secret` | `Secret`, the type of a password in both: never printed nor serialized, wiped when dropped. Each gives it as its own, so a product names neither this crate nor its version | Here |
 | `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here: [`docs/files.md`](docs/files.md) |
 
 What goes in each crate, what stays in the products and why:
@@ -50,7 +51,7 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 | `testing/support`, `testing/docker` | SpelaionSSH, the same folders | the same |
 | `crates/spelaion-files`: `profiles`, `types`, `user`, `vars`, `reference`, `trust`, `known_hosts`, `problem`, `atomic`, `edit` | SpelaionSSH, `crates/spelaionssh-config`: `profiles`, `types`, `vars`, `references`, `trust`, `problem`, `atomic`, and parts of `save`, `model` and `invalid` | `a854f14ca4d1128aed6a4d640e5314732667dd73` |
 | `crates/spelaion-files`: `keychain`, `secret_reading`, parts of `secret_programs` | SpelaionSSH, `crates/spelaionssh-core/src/secrets.rs` | the same |
-| `crates/spelaion-files`: `secret` | SpelaionSSH, `crates/spelaion-transport/src/secret.rs` | the same |
+| `crates/spelaion-secret` | SpelaionSSH, `crates/spelaion-transport/src/secret.rs` | the same |
 | `crates/spelaion-files`: `keychain_names`, the time limit of `secret_programs` | SpelaionDB, `crates/spelaion-config`: `accounts`, `identity`, `secrets` | `1057086ca86bec64d7edc53d44bd63c728a996fb` |
 | `crates/spelaion-files`: `secret_process` | SpelaionDB, `crates/spelaion-ssh/src/process_tree.rs` | the same |
 | `crates/spelaion-files/tests/fixtures/shared` | SpelaionDB's files, through SpelaionSSH's `tests/fixtures/spelaiondb` | its `README.md` says |
