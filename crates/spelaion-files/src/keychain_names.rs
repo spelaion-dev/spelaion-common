@@ -41,6 +41,34 @@ impl FolderRoot {
         canonical_text(path).map(Self)
     }
 
+    /// The root at `path`, which [`FolderRoot::of`] gave once and a product kept: nothing is
+    /// looked for on the disk, so the entries of a folder that is gone, or on a disk that is not
+    /// there, can still be named. A path that is not written as `of` writes it is refused, since
+    /// its names would be other names: a relative one, one with `.`, `..`, `//` or a separator at
+    /// its end, and on Windows one without `\\?\`.
+    pub fn known(path: &Path) -> io::Result<Self> {
+        let refused = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
+        let text = path
+            .to_str()
+            .ok_or_else(|| refused("the path is not valid text"))?;
+        // `components` leaves out what a canonical path does not have, but for `..` and, after
+        // `\\?\`, `.` and `/`.
+        let rebuilt: PathBuf = path.components().collect();
+        let dots = path
+            .components()
+            .any(|part| part.as_os_str() == "." || part.as_os_str() == "..");
+        if !path.is_absolute()
+            || dots
+            || rebuilt.as_os_str() != path.as_os_str()
+            || (cfg!(windows) && (!text.starts_with(r"\\?\") || text.contains('/')))
+        {
+            return Err(refused(
+                "the path is not a full one, as the system writes it",
+            ));
+        }
+        Ok(Self(text.to_owned()))
+    }
+
     /// A root as it is, for tests of folders that are not there.
     #[cfg(test)]
     pub(crate) fn from_canonical(root: &str) -> Self {
@@ -118,17 +146,28 @@ pub fn older_name(
     was_trusted: &dyn Fn(&Path) -> bool,
 ) -> Option<String> {
     let own = entry.strip_prefix(&KeychainScope::Folder(root.clone()).entry(""))?;
-    let body = format!("{root}/{own}");
-    if body.contains("//") {
-        return None;
-    }
-    let only_ours = body
-        .match_indices('/')
-        .map(|(at, _)| &body[..at])
-        .filter(|folder| could_be_a_root(folder) && *folder != root.as_str())
-        .map(PathBuf::from)
-        .all(|folder| !may_be_a_repository(&folder) && !was_trusted(&folder));
-    only_ours.then(|| format!("repo:{body}"))
+    only_this_folder(root.as_str(), own, was_trusted).then(|| format!("repo:{root}/{own}"))
+}
+
+/// Whether `<folder>/<own>`, the part of an old name after its kind (`repo:` or a product's own),
+/// can only have been written by `folder`: [`older_name`]'s rule, for the other names a product
+/// gave its entries. `folder` is the text the name has, which may not be the root's
+/// ([`FolderRoot::as_str`]): a product may have written a Windows path without its `\\?\`.
+///
+/// It is looked for on the disk each time: the answer is good only for the moment.
+pub fn only_this_folder(folder: &str, own: &str, was_trusted: &dyn Fn(&Path) -> bool) -> bool {
+    let body = format!("{folder}/{own}");
+    !body.contains("//")
+        && body
+            .match_indices('/')
+            .map(|(at, _)| &body[..at])
+            .filter(|other| could_be_a_root(other) && *other != folder)
+            .all(|other| {
+                // It may stand for a path that is not text, and that cannot be looked for.
+                !other.contains(char::REPLACEMENT_CHARACTER)
+                    && !may_be_a_repository(Path::new(other))
+                    && !was_trusted(Path::new(other))
+            })
 }
 
 /// Whether a text could be a canonical root: a Windows path never holds `/`.
@@ -230,6 +269,55 @@ mod tests {
         assert_eq!(older_name(&root, "~/tunnel/jump/1/password", &nobody), None);
         assert_eq!(older_name(&root, "repo:/other//x", &nobody), None);
         assert_eq!(older_name(&root, &scope.entry("a//b"), &nobody), None);
+    }
+
+    /// The rule does not depend on how the name starts, nor on how the folder was written.
+    #[test]
+    fn any_kind_of_old_name_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = FolderRoot::of(dir.path()).unwrap();
+        let nobody = |_: &Path| false;
+        for folder in [root.as_str(), root.as_str().trim_start_matches(r"\\?\")] {
+            assert!(only_this_folder(folder, "web/password", &nobody));
+            assert!(!only_this_folder(folder, "a//b", &nobody));
+            assert!(!only_this_folder(folder, "/b", &nobody));
+        }
+    }
+
+    #[test]
+    fn a_known_root_is_the_one_the_disk_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("repo");
+        std::fs::create_dir(&gone).unwrap();
+        let root = FolderRoot::of(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert!(FolderRoot::of(&gone).is_err());
+        assert_eq!(FolderRoot::known(root.as_path()).unwrap(), root);
+
+        let text = root.as_str();
+        let separator = std::path::MAIN_SEPARATOR;
+        for other in [
+            String::new(),
+            "repo".to_owned(),
+            format!("{text}{separator}"),
+            format!("{text}{separator}.{separator}a"),
+            format!("{text}{separator}..{separator}a"),
+            format!("{text}{separator}{separator}a"),
+            format!("{text}//a"),
+        ] {
+            assert!(FolderRoot::known(Path::new(&other)).is_err(), "{other:?}");
+        }
+        #[cfg(windows)]
+        for other in [
+            r"D:\work\a",
+            "D:/work/a",
+            r"\\?\D:\work/a",
+            r"\\server\share\a",
+        ] {
+            assert!(FolderRoot::known(Path::new(other)).is_err(), "{other:?}");
+        }
+        #[cfg(windows)]
+        assert!(FolderRoot::known(Path::new(r"\\?\UNC\server\share\a")).is_ok());
     }
 
     /// On Windows a root never holds `/`, so an older name has one reading only.

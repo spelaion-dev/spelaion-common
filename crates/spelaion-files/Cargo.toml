@@ -7,39 +7,54 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Reading secrets: the system's keychain, and the programs of `op://` and `cmd:`. Off unless it is
+# asked for, so that a crate that only reads the files cannot read a secret nor run a program.
+secrets = [
+    "dep:keyring-core",
+    "dep:win32job",
+    "dep:windows-native-keyring-store",
+    "dep:rustix",
+    "dep:apple-native-keyring-store",
+    "dep:dbus-secret-service-keyring-store",
+]
+
 [dependencies]
 # The system's keychain: one store per platform, below.
-keyring-core = "1"
+keyring-core = { version = "1", optional = true }
 # The JSON Schema of each file, generated from its Rust types.
 schemars = "1.1"
 serde.workspace = true
+spelaion-secret.workspace = true
 thiserror.workspace = true
 # Reading a file, with the line of each error.
 toml = { version = "1", features = ["preserve_order"] }
 # Writing one, keeping its comments and order.
 toml_edit = "0.25"
-# A secret's memory is overwritten when it is dropped.
+# What a secret's program printed is overwritten once it is read.
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 # A secret's command and everything it starts, stopped together (a job object).
-win32job = "2"
-windows-native-keyring-store = { version = "1", default-features = false }
+win32job = { version = "2", optional = true }
+windows-native-keyring-store = { version = "1", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # The same, with a process group.
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1", features = ["keychain"] }
+apple-native-keyring-store = { version = "1", features = ["keychain"], optional = true }
 
 # The Secret Service, through libdbus: the pure Rust variant brings unmaintained crates
 # (RUSTSEC-2026-0370, 0371 and 0372). `crypto-rust`: the secret crosses D-Bus encrypted,
 # without OpenSSL.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"], optional = true }
 
 [dev-dependencies]
+# Itself, with `secrets`: its tests run in every `cargo test`, with no flag to forget.
+spelaion-files = { path = ".", features = ["secrets"] }
 serde_json = "1"
 tempfile.workspace = true
 

@@ -38,6 +38,7 @@ mod agents;
 mod auth;
 mod connection;
 mod forwards;
+mod gained_host_key;
 mod hostkeys;
 mod keygen;
 mod knock;
@@ -45,10 +46,10 @@ mod known_hosts_page;
 mod log;
 mod ppk;
 mod problems;
+mod program_end;
 mod proxy;
 mod rfc4716;
 mod route;
-mod secret;
 mod stream;
 mod x11;
 
@@ -64,6 +65,7 @@ pub use agents::{
 pub use connection::{
     ChannelEvent, Connection, RemoteForward, Sent, SessionChannel, connect, connect_logged,
 };
+pub use gained_host_key::{HostKeyPlace, ProvenHostKey};
 pub use hostkeys::{KnownHosts, TeamFile};
 pub use keygen::{
     KdfSetting, KeyCurve, KeyDescription, KeyFileError, KeyFileFormat, KeyFormats, KeyKind,
@@ -81,8 +83,9 @@ pub use problems::{
     AlgorithmKind, CertificateProblem, ChannelRequest, ChannelStep, CommandProblem, ConnectProblem,
     HopProblem, HostLineProblem, KeyProblem, LegacySwitch, NoCommonAlgorithm, RouteProblem,
 };
+pub use program_end::ProgramEnd;
 pub use route::{ByteStream, Route};
-pub use secret::Secret;
+pub use spelaion_secret::Secret;
 pub use stream::{open_stream, open_stream_logged};
 pub use x11::X11Display;
 
@@ -245,14 +248,15 @@ impl Login {
     }
 }
 
-/// A SOCKS5 or HTTP proxy.
+/// A SOCKS5, SOCKS4 or HTTP proxy.
 #[derive(Debug, Clone)]
 pub struct ProxySpec {
     pub kind: ProxyKind,
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
-    /// Asked through [`Interaction`] when there is a user and no password.
+    /// Asked through [`Interaction`] when there is a user and no password, except for SOCKS4,
+    /// which has none.
     pub password: Option<Secret>,
 }
 
@@ -261,8 +265,8 @@ pub enum ProxyKind {
     /// SOCKS5; the proxy resolves the target's name.
     Socks5,
     /// SOCKS4, and SOCKS4a for a name, which the proxy resolves (ROUTE-8). A user id and no
-    /// password: a route that gives a SOCKS4 proxy a password is refused. Not yet a value of a
-    /// network profile (SpelaionDB's file; SDB-568).
+    /// password: a route that gives a SOCKS4 proxy a password is refused. It cannot reach an
+    /// IPv6 address.
     Socks4,
     /// HTTP `CONNECT`.
     Http,
@@ -279,7 +283,10 @@ pub struct ConnectOptions {
     /// (`ServerAliveCountMax`). 0 never gives up.
     pub keepalive_count: u32,
     /// How long each hop may take to answer and finish the SSH handshake. Authentication is
-    /// not counted: it may be waiting for the person (a passphrase, a 2FA code).
+    /// not counted: it may be waiting for the person (a passphrase, a 2FA code). Once connected,
+    /// how long the server may take to answer the opening of a session channel, what is asked on
+    /// one (a terminal, a shell, SFTP; a command's start has its caller's limit) or a remote
+    /// forward, and the target of [`open_stream`] to be reached.
     pub connect_timeout: Duration,
 }
 
@@ -523,6 +530,15 @@ pub trait Interaction: Send + Sync {
     /// Hop `hop`'s server refused the password [`Interaction::typed_password`] gave: it is not
     /// to be given again.
     async fn forget_typed_password(&self, _hop: &PasswordHop) {}
+
+    /// Whether a person is there to be offered a post-quantum host key that a known host's
+    /// server proves (ADR-029). Only then is a server asked for a proof, and only then can the
+    /// connection have a [`ProvenHostKey`]. By default no, so a connection of an interaction
+    /// that does not override it (the MCP server's, the command line's, an agent's) never gains
+    /// one.
+    fn gains_host_keys(&self) -> bool {
+        false
+    }
 }
 
 /// The hop a typed password is for: its index (0-based) and the user and host it logs in as,
@@ -693,7 +709,9 @@ pub enum TransportError {
     #[error("cancelled")]
     Cancelled,
 
-    /// A hop did not answer, or did not finish the SSH handshake, in time.
+    /// A hop did not answer, or did not finish the SSH handshake, in time; or the server, on a
+    /// connection that is still up, did not answer the opening of a session channel, what was
+    /// asked on one or a remote forward.
     #[error("hop {} ({host}): no response in {}", hop + 1, route::seconds(*after))]
     Timeout {
         hop: usize,

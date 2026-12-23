@@ -4,13 +4,14 @@ members = ["crates/*", "testing/support"]
 
 # One version for the whole repository, the one its tag names (`vX.Y.Z`).
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/spelaion-dev/spelaion-common"
 publish = false
 
 [workspace.dependencies]
+spelaion-secret = { path = "crates/spelaion-secret" }
 spelaion-testing = { path = "testing/support" }
 
 async-trait = "0.1"

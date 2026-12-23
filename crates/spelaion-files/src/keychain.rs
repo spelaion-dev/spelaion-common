@@ -62,40 +62,73 @@ pub fn remember(
     }
 }
 
-/// Forgets `entry` and the entry `older` it was named before, the same two [`read_or_move`]
-/// reads: one left behind would come back on the next read. Both are tried even if one fails,
+/// Forgets `entry` and the entries `older` it was named before, the same ones [`read_or_move`]
+/// reads: one left behind would come back on the next read. All are tried even if one fails,
 /// which is an error. With no keychain there is nothing to forget, which is not one.
-pub fn forget(
-    keychain: &dyn Keychain,
-    entry: &str,
-    older: Option<&str>,
-) -> Result<(), KeychainError> {
+pub fn forget(keychain: &dyn Keychain, entry: &str, older: &[String]) -> Result<(), KeychainError> {
     if !keychain.available() {
         return Ok(());
     }
-    let before = older.map_or(Ok(()), |older| keychain.delete(older));
-    keychain.delete(entry).and(before)
+    older
+        .iter()
+        .map(|older| keychain.delete(older))
+        .fold(keychain.delete(entry), Result::and)
 }
 
-/// Reads `entry` or, when there is none, the entry `older` it was named before
-/// ([`crate::keychain_names::older_name`]), which is then moved to its name of today. A move
-/// that fails leaves it where it was, read the same way the next time.
+/// The secret of `entry`, and the one of `older` it is still under, if it is.
+fn find<'a>(
+    keychain: &dyn Keychain,
+    entry: &str,
+    older: &'a [String],
+) -> Result<Option<(Secret, Option<&'a str>)>, KeychainError> {
+    if let Some(secret) = keychain.get(entry)? {
+        return Ok(Some((secret, None)));
+    }
+    for name in older {
+        if let Some(secret) = keychain.get(name)? {
+            return Ok(Some((secret, Some(name))));
+        }
+    }
+    if older.is_empty() {
+        return Ok(None);
+    }
+    // Another product, or another window of this one, may have moved it meanwhile.
+    Ok(keychain.get(entry)?.map(|secret| (secret, None)))
+}
+
+/// What [`read_or_move`] would give, with nothing moved.
+pub fn look(
+    keychain: &dyn Keychain,
+    entry: &str,
+    older: &[String],
+) -> Result<Option<Secret>, KeychainError> {
+    Ok(find(keychain, entry, older)?.map(|(secret, _)| secret))
+}
+
+/// Reads `entry` or, when there is none, the first there is of the entries `older` it was named
+/// before, in their order ([`crate::keychain_names::older_name`], and a product's own that
+/// [`crate::keychain_names::only_this_folder`] accepts). That one is then moved to its name of
+/// today. A move that fails leaves it where it was, read the same way the next time.
 pub fn read_or_move(
     keychain: &dyn Keychain,
     entry: &str,
-    older: Option<&str>,
+    older: &[String],
 ) -> Result<Option<Secret>, KeychainError> {
-    if let Some(secret) = keychain.get(entry)? {
-        return Ok(Some(secret));
-    }
-    let Some(older) = older else {
+    let Some((secret, under)) = find(keychain, entry, older)? else {
         return Ok(None);
     };
-    let Some(secret) = keychain.get(older)? else {
-        return Ok(None);
-    };
-    if remember(keychain, entry, &secret).is_ok() {
-        let _ = keychain.delete(older);
+    if let Some(under) = under {
+        match remember(keychain, entry, &secret) {
+            // One that is not deleted is not read again: today's name comes first.
+            Ok(()) => {
+                let _ = keychain.delete(under);
+            }
+            // What was kept in its place would be read before the good one the next time.
+            Err(KeychainError::NotKept { .. }) => {
+                let _ = keychain.delete(entry);
+            }
+            Err(KeychainError::Unavailable | KeychainError::Failed { .. }) => {}
+        }
     }
     Ok(Some(secret))
 }
@@ -177,8 +210,14 @@ pub(crate) mod tests {
         pub entries: Mutex<BTreeMap<String, String>>,
         pub available: bool,
         pub keeps: bool,
+        /// What it keeps in place of what it is given.
+        pub alters: Option<&'static str>,
         /// An entry it refuses to delete.
         pub stuck: Option<&'static str>,
+    }
+
+    fn older(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&name| name.to_owned()).collect()
     }
 
     impl Memory {
@@ -192,6 +231,7 @@ pub(crate) mod tests {
                 ),
                 available: true,
                 keeps: true,
+                alters: None,
                 stuck: None,
             }
         }
@@ -210,10 +250,10 @@ pub(crate) mod tests {
         }
         fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
             if self.keeps {
-                self.entries
-                    .lock()
-                    .unwrap()
-                    .insert(entry.to_owned(), secret.expose().to_owned());
+                self.entries.lock().unwrap().insert(
+                    entry.to_owned(),
+                    self.alters.unwrap_or(secret.expose()).to_owned(),
+                );
             }
             Ok(())
         }
@@ -246,19 +286,19 @@ pub(crate) mod tests {
             remember(&keychain, "a", &secret),
             Err(KeychainError::Unavailable)
         );
-        assert_eq!(forget(&keychain, "a", None), Ok(()));
+        assert_eq!(forget(&keychain, "a", &[]), Ok(()));
     }
 
     #[test]
     fn an_older_entry_is_moved_to_its_name() {
         let keychain = Memory::with(&[("old", "hunter2")]);
-        let read = read_or_move(&keychain, "new", Some("old")).unwrap();
+        let read = read_or_move(&keychain, "new", &older(&["old"])).unwrap();
         assert_eq!(read, Some(Secret::new("hunter2")));
         assert_eq!(keychain.names(), ["new"]);
 
         // One of today's name wins, and the older is left alone.
         let keychain = Memory::with(&[("new", "a"), ("old", "b")]);
-        let read = read_or_move(&keychain, "new", Some("old")).unwrap();
+        let read = read_or_move(&keychain, "new", &older(&["old"])).unwrap();
         assert_eq!(read, Some(Secret::new("a")));
         assert_eq!(keychain.names(), ["new", "old"]);
 
@@ -266,12 +306,84 @@ pub(crate) mod tests {
         let mut keychain = Memory::with(&[("old", "hunter2")]);
         keychain.keeps = false;
         assert!(
-            read_or_move(&keychain, "new", Some("old"))
+            read_or_move(&keychain, "new", &older(&["old"]))
                 .unwrap()
                 .is_some()
         );
         assert_eq!(keychain.names(), ["old"]);
-        assert_eq!(read_or_move(&keychain, "new", None), Ok(None));
+        assert_eq!(read_or_move(&keychain, "new", &[]), Ok(None));
+    }
+
+    /// What was kept instead would be read before the good one the next time.
+    #[test]
+    fn a_wrong_value_a_move_left_is_not_read_the_next_time() {
+        let mut keychain = Memory::with(&[("old", "hunter2")]);
+        keychain.alters = Some("hunt");
+        for _ in 0..2 {
+            assert_eq!(
+                read_or_move(&keychain, "new", &older(&["old"])),
+                Ok(Some(Secret::new("hunter2")))
+            );
+            assert_eq!(keychain.names(), ["old"]);
+        }
+    }
+
+    #[test]
+    fn several_older_entries_are_looked_for_in_their_order() {
+        let names = older(&["first", "second"]);
+        let keychain = Memory::with(&[("first", "a"), ("second", "b")]);
+        assert_eq!(look(&keychain, "new", &names), Ok(Some(Secret::new("a"))));
+        assert_eq!(keychain.names(), ["first", "second"], "nothing is moved");
+        assert_eq!(
+            read_or_move(&keychain, "new", &names),
+            Ok(Some(Secret::new("a")))
+        );
+        // The other one stays, unread, until the secret is forgotten.
+        assert_eq!(keychain.names(), ["new", "second"]);
+        assert_eq!(
+            read_or_move(&keychain, "new", &names),
+            Ok(Some(Secret::new("a")))
+        );
+        assert_eq!(forget(&keychain, "new", &names), Ok(()));
+        assert!(keychain.names().is_empty());
+
+        let keychain = Memory::with(&[("second", "b")]);
+        assert_eq!(
+            read_or_move(&keychain, "new", &names),
+            Ok(Some(Secret::new("b")))
+        );
+        assert_eq!(keychain.names(), ["new"]);
+        assert_eq!(look(&keychain, "none", &names), Ok(None));
+    }
+
+    /// Another window moves the entry between this one's two looks.
+    #[test]
+    fn an_entry_moved_meanwhile_is_found_under_its_name() {
+        struct Moves(Memory);
+        impl Keychain for Moves {
+            fn available(&self) -> bool {
+                true
+            }
+            fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError> {
+                if entry == "old" {
+                    let mut entries = self.0.entries.lock().unwrap();
+                    let moved = entries.remove("old").unwrap();
+                    entries.insert("new".into(), moved);
+                }
+                self.0.get(entry)
+            }
+            fn set(&self, _: &str, _: &Secret) -> Result<(), KeychainError> {
+                panic!("nothing to move")
+            }
+            fn delete(&self, _: &str) -> Result<(), KeychainError> {
+                panic!("nothing to delete")
+            }
+        }
+        let keychain = Moves(Memory::with(&[("old", "hunter2")]));
+        assert_eq!(
+            read_or_move(&keychain, "new", &older(&["old"])),
+            Ok(Some(Secret::new("hunter2")))
+        );
     }
 
     /// Forgotten is forgotten: no later read brings it back from its older name.
@@ -283,8 +395,8 @@ pub(crate) mod tests {
             &[("new", "a"), ("old", "hunter2")],
         ] {
             let keychain = Memory::with(entries);
-            assert_eq!(forget(&keychain, "new", Some("old")), Ok(()));
-            assert_eq!(read_or_move(&keychain, "new", Some("old")), Ok(None));
+            assert_eq!(forget(&keychain, "new", &older(&["old"])), Ok(()));
+            assert_eq!(read_or_move(&keychain, "new", &older(&["old"])), Ok(None));
             assert!(keychain.names().is_empty());
         }
         // One that cannot be deleted is told, and the other goes all the same.
@@ -292,7 +404,7 @@ pub(crate) mod tests {
             let mut keychain = Memory::with(&[("new", "a"), ("old", "b")]);
             keychain.stuck = Some(stuck);
             assert!(matches!(
-                forget(&keychain, "new", Some("old")),
+                forget(&keychain, "new", &older(&["old"])),
                 Err(KeychainError::Failed { entry, .. }) if entry == stuck
             ));
             assert_eq!(keychain.names(), [stuck], "{other} was forgotten");
@@ -323,9 +435,9 @@ pub(crate) mod tests {
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
         remember(&SystemKeychain, &entry, &secret).unwrap();
         let kept = SystemKeychain.get(&entry);
-        forget(&SystemKeychain, &entry, None).unwrap();
+        forget(&SystemKeychain, &entry, &[]).unwrap();
         assert_eq!(kept, Ok(Some(secret)));
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
-        assert_eq!(forget(&SystemKeychain, &entry, None), Ok(()));
+        assert_eq!(forget(&SystemKeychain, &entry, &[]), Ok(()));
     }
 }

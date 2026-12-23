@@ -1,0 +1,19 @@
+[package]
+name = "spelaion-secret"
+description = "A password or a passphrase that is never printed nor written, and is wiped when dropped"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# A secret's memory is overwritten when it is dropped.
+zeroize = "1"
+
+[dev-dependencies]
+# Only to check that `Secret` cannot be serialized.
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -55,11 +55,11 @@ impl SecretSources {
     }
 }
 
-/// Reads the secret at `source`. `older_entry` is the name its keychain entry had before, if any
-/// ([`crate::keychain_names::older_name`]).
+/// Reads the secret at `source`. `older_entries` are the names its keychain entry had before, in
+/// the order to look ([`read_or_move`]).
 pub fn read_secret(
     source: &SecretSource,
-    older_entry: Option<&str>,
+    older_entries: &[String],
     sources: &SecretSources,
 ) -> Result<ReadSecret, SecretError> {
     let printed = |result: Result<Secret, ProgramFailure>| match result {
@@ -75,7 +75,7 @@ pub fn read_secret(
                 return Err(KeychainError::Unavailable.into());
             }
             Ok(
-                match read_or_move(sources.keychain.as_ref(), entry, older_entry)? {
+                match read_or_move(sources.keychain.as_ref(), entry, older_entries)? {
                     Some(secret) => ReadSecret::Found(secret),
                     None => ReadSecret::Ask {
                         remember_in: Some(entry.clone()),
@@ -134,7 +134,7 @@ mod tests {
     ) -> Result<ReadSecret, SecretError> {
         read_secret(
             &source,
-            older,
+            &older.map(str::to_owned).into_iter().collect::<Vec<_>>(),
             &SecretSources {
                 keychain: keychain.clone(),
                 programs: programs.clone(),

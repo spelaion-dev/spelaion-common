@@ -7,23 +7,24 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle};
-use russh::keys::{Algorithm, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PublicKey, PublicKeyOrCertificate};
 use russh::{Preferred, cipher, kex, mac};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::process::Child;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::Secret;
 use crate::auth::authenticate;
 use crate::forwards::Forwards;
+use crate::gained_host_key::{self, Accepted, Announcing, Proven};
 use crate::hostkeys::{self, HostKeyTypes, KnownHosts};
 use crate::log::Log;
 use crate::{
     AlgorithmKind, Algorithms, CommandProblem, ConnectProblem, ConnectionState, HopKeys,
     HopProblem, HopSpec, HostInfo, HostKeyProof, Interaction, KnockSequence, LegacySwitch,
-    LogEvent, Login, NoCommonAlgorithm, ProxySpec, RouteProblem, RouteSpec, RouteStage,
-    SecretRequest, Target, TransportError, Via,
+    LogEvent, Login, NoCommonAlgorithm, ProvenHostKey, ProxySpec, RouteProblem, RouteSpec,
+    RouteStage, SecretRequest, Target, TransportError, Via,
 };
 
 /// How many questions a hop's handshake is waiting on a person to answer. The hop's connect
@@ -129,6 +130,10 @@ impl Interaction for Timed {
 
     async fn forget_typed_password(&self, hop: &crate::PasswordHop) {
         self.inner.forget_typed_password(hop).await;
+    }
+
+    fn gains_host_keys(&self) -> bool {
+        self.inner.gains_host_keys()
     }
 }
 
@@ -363,6 +368,12 @@ pub(crate) struct HopHandler {
     algorithms: Arc<Mutex<Option<Algorithms>>>,
     /// What the host key it accepted proves (AUTH-10, ADR-029); a rekey checks it again.
     host_key: Arc<Mutex<Option<HostKeyProof>>>,
+    /// The key this connection was accepted with, as the server presented it: `russh` asks only
+    /// in the first key exchange.
+    accepted: Accepted,
+    /// Where the first hybrid key the server announces goes, to be proved (ADR-029); `None`
+    /// once one went, and when nobody is there to be offered it.
+    announced: Option<oneshot::Sender<PublicKey>>,
     log: Log,
 }
 
@@ -490,6 +501,8 @@ impl client::Handler for HopHandler {
                 let trusted = proved.is_some();
                 if let Some(proved) = proved {
                     *self.host_key.lock().expect("lock poisoned") = Some(proved);
+                    *self.accepted.lock().expect("lock poisoned") =
+                        Some(Arc::new(hostkeys::Presented::new(key)));
                 }
                 Ok(trusted)
             }
@@ -503,13 +516,24 @@ impl client::Handler for HopHandler {
     /// delays (about 40 ms on Linux) when it has nothing to send (SSH-110). A keepalive carries
     /// the ACK at once. It asks for a reply: `russh` 0.65.4 queues every keepalive as awaiting
     /// one, and a server's reply to a later request (a remote forward's) would otherwise be
-    /// taken for this one's. The keys themselves are not used.
+    /// taken for this one's.
+    ///
+    /// Of the keys, only the first hybrid one is used (ADR-029), and only to ask the server to
+    /// prove it (`gained_host_key::ask`, in a task of its own: awaited here, the proof would
+    /// wait for itself).
     async fn openssh_ext_host_keys_announced(
         &mut self,
-        _keys: Vec<russh::keys::PublicKey>,
+        keys: Vec<PublicKey>,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let _ = session.send_keepalive(true);
+        if let Some(key) = keys
+            .into_iter()
+            .find(|key| hostkeys::is_hybrid(&key.algorithm()))
+            && let Some(announced) = self.announced.take()
+        {
+            let _ = announced.send(key);
+        }
         Ok(())
     }
 
@@ -603,6 +627,10 @@ pub struct Route {
     agent_forwarding: AgentForwarding,
     /// The last hop's X11 forwarding, once asked for (SSH-72).
     x11: X11Slot,
+    /// The hybrid host keys its hops proved, and the tasks that ask for the proofs, which end
+    /// with the route (ADR-029, SSH-219).
+    proven: Proven,
+    _asking: Vec<gained_host_key::Asking>,
 }
 
 impl Route {
@@ -698,6 +726,9 @@ impl Route {
         let x11 = X11Slot::default();
         let mut sessions: Vec<Arc<Handle<HopHandler>>> = Vec::new();
         let mut child = None;
+        let proven = Proven::default();
+        let mut asking_for_keys = Vec::new();
+        let gains_host_keys = ui.gains_host_keys();
 
         for (hop, hop_spec) in spec.hops.iter().enumerate() {
             // The first hop behind a proxy starts once the proxy has let us through.
@@ -710,6 +741,8 @@ impl Route {
             negotiated.push(algorithms.clone());
             let host_key = Arc::new(Mutex::new(None));
             host_keys.push(host_key.clone());
+            let accepted = Arc::new(Mutex::new(None));
+            let (announced_to, announced) = oneshot::channel();
             let outcome = Arc::new(Mutex::new(None));
             // The questions of this hop's handshake (the unknown-host one) wait for the person:
             // their time is not counted against the connect timeout (SpelaionDB's ADR-007).
@@ -732,6 +765,8 @@ impl Route {
                 lifecycle: lifecycle.clone(),
                 algorithms,
                 host_key,
+                accepted: accepted.clone(),
+                announced: gains_host_keys.then_some(announced_to),
                 log: log.clone(),
             };
             log.emit(|| LogEvent::Reaching {
@@ -894,7 +929,23 @@ impl Route {
                 }
             };
             log.emit(|| LogEvent::HopUp { hop });
-            sessions.push(Arc::new(session));
+            let session = Arc::new(session);
+            if gains_host_keys {
+                // Only now that the hop has logged in: before, no announcement is used.
+                asking_for_keys.push(gained_host_key::ask(
+                    Arc::downgrade(&session),
+                    Announcing {
+                        hop,
+                        host: hop_spec.host.clone(),
+                        port: hop_spec.port,
+                        known: known.clone(),
+                        accepted,
+                        announced,
+                    },
+                    proven.clone(),
+                ));
+            }
+            sessions.push(session);
         }
 
         // A hop lost after its own opening, while a later one opened.
@@ -922,6 +973,8 @@ impl Route {
         route.forwards = forwards;
         route.agent_forwarding = agent_forwarding;
         route.x11 = x11;
+        route.proven = proven;
+        route._asking = asking_for_keys;
         Ok(route)
     }
 
@@ -937,7 +990,14 @@ impl Route {
             forwards: Arc::new(Forwards::default()),
             agent_forwarding: AgentForwarding::default(),
             x11: X11Slot::default(),
+            proven: Proven::default(),
+            _asking: Vec::new(),
         }
+    }
+
+    /// The hybrid host keys the route's servers proved so far, and each one more as it is.
+    pub(crate) fn proven_host_keys(&self) -> watch::Receiver<Vec<ProvenHostKey>> {
+        self.proven.subscribe()
     }
 
     /// The route's remote forwards.
@@ -1038,75 +1098,99 @@ impl Route {
     /// (or through the proxy alone) and closes it at once, within `timeout`. Nothing is sent
     /// to the target. The connection test's "reach the target" step (SpelaionDB's ADR-032).
     pub async fn probe(&self, target: &Target, timeout: Duration) -> Result<(), TransportError> {
-        self.lifecycle.usable()?;
-        let failed = |message: String, timed_out: bool| TransportError::Target {
-            host: target.host.clone(),
-            port: target.port,
-            message,
-            timed_out,
-        };
-        match &self.shape {
-            Shape::Proxy(proxy, _) => {
-                // Its password was asked when the route opened.
-                let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
-                crate::proxy::connect(proxy, &target.host, target.port, timeout, &ui).await?;
-                Ok(())
-            }
-            Shape::Hops { last, .. } => {
-                let open = last.channel_open_direct_tcpip(
-                    target.host.clone(),
-                    target.port.into(),
-                    "127.0.0.1",
-                    0,
-                );
-                match tokio::time::timeout(timeout, open).await {
-                    Ok(Ok(channel)) => {
-                        let _ = channel.close().await;
-                        Ok(())
-                    }
-                    Ok(Err(e)) => Err(failed(e.to_string(), false)),
-                    Err(_) => Err(failed(format!("no answer in {}", seconds(timeout)), true)),
-                }
-            }
-        }
+        self.stream_within(target, timeout).await.map(drop)
     }
 
     /// A byte stream to `target`: a `direct-tcpip` channel of the last session, or a
     /// connection through the proxy alone. Several streams share the route's sessions. This is
     /// what each connection to SpelaionDB's local port got, handed to the caller instead.
+    ///
+    /// A channel has no time limit, as OpenSSH's forwards have none: the last hop answers once it
+    /// has reached the target, or given up. One it opens once this future is dropped is closed.
     pub async fn stream(&self, target: &Target) -> Result<ByteStream, TransportError> {
         self.lifecycle.usable()?;
         match &self.shape {
-            Shape::Proxy(proxy, timeout) => {
-                // The password was asked when the route opened: nothing to ask here.
-                let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
-                let stream =
-                    crate::proxy::connect(proxy, &target.host, target.port, *timeout, &ui).await?;
-                Ok(ByteStream::new(stream))
-            }
+            Shape::Proxy(proxy, timeout) => through_proxy(proxy, target, *timeout).await,
+            Shape::Hops { last, .. } => self.open_channel(last, target).await,
+        }
+    }
+
+    /// [`Route::stream`], opened within `limit`.
+    pub(crate) async fn stream_within(
+        &self,
+        target: &Target,
+        limit: Duration,
+    ) -> Result<ByteStream, TransportError> {
+        self.lifecycle.usable()?;
+        match &self.shape {
+            Shape::Proxy(proxy, _) => through_proxy(proxy, target, limit).await,
             Shape::Hops { last, .. } => {
-                let channel = last
-                    .channel_open_direct_tcpip(
-                        target.host.clone(),
-                        target.port.into(),
-                        "127.0.0.1",
-                        0,
-                    )
-                    .await
-                    .map_err(|e| TransportError::Target {
-                        host: target.host.clone(),
-                        port: target.port,
-                        message: e.to_string(),
-                        timed_out: false,
-                    })?;
-                Ok(ByteStream::new(channel.into_stream()))
+                match tokio::time::timeout(limit, self.open_channel(last, target)).await {
+                    Ok(opened) => opened,
+                    Err(_) => {
+                        self.usable()?;
+                        Err(TransportError::Target {
+                            host: target.host.clone(),
+                            port: target.port,
+                            message: format!("no answer in {}", seconds(limit)),
+                            timed_out: true,
+                        })
+                    }
+                }
             }
         }
     }
 
+    /// A `direct-tcpip` channel of `session` to `target`, for as long as the server takes.
+    async fn open_channel(
+        &self,
+        session: &Arc<Handle<HopHandler>>,
+        target: &Target,
+    ) -> Result<ByteStream, TransportError> {
+        let session = session.clone();
+        let (host, port) = (target.host.clone(), target.port);
+        self.answer(async move {
+            let channel = session
+                .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                .await?;
+            Ok(ByteStream::new(channel.into_stream()))
+        })
+        .await
+        .map_err(|error| match self.usable() {
+            Err(down) => down,
+            Ok(()) => TransportError::Target {
+                host: target.host.clone(),
+                port: target.port,
+                message: error.to_string(),
+                timed_out: false,
+            },
+        })
+    }
+
+    /// The server's answer to `asked`, waited for in a task of its own, so it is always taken:
+    /// `russh` waits with no limit, and leaves what the server grants open there when whoever
+    /// asked stops waiting before it does. `asked` gives what closes itself when dropped, as it
+    /// is when nobody waits any more. The wait does not hold the route: it ends with it.
+    pub(crate) async fn answer<T: Send + 'static>(
+        &self,
+        asked: impl Future<Output = Result<T, russh::Error>> + Send + 'static,
+    ) -> Result<T, russh::Error> {
+        let mut state = self.state();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                got = asked => {
+                    let _ = answer.send(got);
+                }
+                _ = state.wait_for(|state| !matches!(state, ConnectionState::Up)) => {}
+            }
+        });
+        answered.await.unwrap_or(Err(russh::Error::Disconnect))
+    }
+
     /// The last hop's session: what a [`crate::Connection`] opens its channels on. `None` for
     /// a route that is only a proxy.
-    pub(crate) fn last_session(&self) -> Option<&Handle<HopHandler>> {
+    pub(crate) fn last_session(&self) -> Option<&Arc<Handle<HopHandler>>> {
         match &self.shape {
             Shape::Hops { last, .. } => Some(last),
             Shape::Proxy(..) => None,
@@ -1147,6 +1231,18 @@ impl Drop for Route {
         // The first hop's command and all it started are killed when `child` drops
         // (`HopProcess`); sessions close when their Handle is dropped.
     }
+}
+
+/// A connection to `target` through the proxy alone, within `limit`. The proxy's password was
+/// asked when the route opened: nothing is asked here.
+async fn through_proxy(
+    proxy: &ProxySpec,
+    target: &Target,
+    limit: Duration,
+) -> Result<ByteStream, TransportError> {
+    let ui: Arc<dyn Interaction> = Arc::new(crate::NonInteractive);
+    let stream = crate::proxy::connect(proxy, &target.host, target.port, limit, &ui).await?;
+    Ok(ByteStream::new(stream))
 }
 
 /// What both kinds of stream are: readable and writable bytes.
@@ -1318,7 +1414,7 @@ pub(crate) fn is_legacy(name: &str) -> bool {
 /// With `legacy` (the route's server with its switch on, ADR-019) the legacy key exchanges and
 /// ciphers follow the modern ones, so a server that offers anything better never gets them.
 fn preferred(types: &HostKeyTypes, legacy: bool) -> Preferred {
-    let key = host_key_order(types, hostkeys::HYBRID_LINES_WRITTEN);
+    let key = host_key_order(types);
     let (mut kex, mut cipher) = (KEX_ORDER.to_vec(), CIPHER_ORDER.to_vec());
     if legacy {
         // Before the extension names, which are announcements and never chosen.
@@ -1405,11 +1501,11 @@ fn handshake_failed(error: &russh::Error, switch: Switch) -> ConnectProblem {
 ///   no type in common, which blocks (`TransportError::HybridHostKeyMissing`);
 /// - a known host whose files pin only classical keys: the classical types, the pinned ones
 ///   first, exactly as before hybrid keys were read;
-/// - a host with nothing pinned: the classical types, or, once `new_hosts_hybrid_first`
-///   (`hostkeys::HYBRID_LINES_WRITTEN`), the hybrid type first and the classical ones after.
+/// - a host with nothing pinned: the hybrid type first and the classical ones after, so a new
+///   host is confirmed with its hybrid key, and pinned by it, when it has one.
 ///
 /// `ssh-mldsa87-p384` is never asked for (`hostkeys::reads`).
-fn host_key_order(types: &HostKeyTypes, new_hosts_hybrid_first: bool) -> Vec<Algorithm> {
+fn host_key_order(types: &HostKeyTypes) -> Vec<Algorithm> {
     let defaults = &Preferred::DEFAULT.key;
     let hybrid: Vec<Algorithm> = defaults
         .iter()
@@ -1425,7 +1521,7 @@ fn host_key_order(types: &HostKeyTypes, new_hosts_hybrid_first: bool) -> Vec<Alg
         return hybrid;
     }
     let classical = preferred_key_types(&types.pinned, &classical);
-    if types.pinned.is_empty() && new_hosts_hybrid_first {
+    if types.pinned.is_empty() {
         hybrid.into_iter().chain(classical).collect()
     } else {
         classical
@@ -1840,21 +1936,15 @@ mod tests {
 
     /// ADR-029's order: a pinned hybrid key is asked for alone, its certificate form too when
     /// an authority is trusted; a known classical host is asked as before; a new host is asked
-    /// for the hybrid type first only once hybrid lines may be written, which they may not yet.
-    /// `ssh-mldsa87-p384` is never asked for.
+    /// for the hybrid type first and the classical ones after. `ssh-mldsa87-p384` is never
+    /// asked for.
     #[test]
-    fn a_pinned_hybrid_key_is_asked_for_alone() {
+    fn a_pinned_hybrid_key_is_asked_for_alone_and_a_new_hosts_first() {
         let pinned = HostKeyTypes {
             pinned: vec![Algorithm::Ed25519, Algorithm::MlDsa44Ed25519],
             certificates: false,
             hybrid: hybrid_pin(),
         };
-        for new_hosts_first in [false, true] {
-            assert_eq!(
-                names(&host_key_order(&pinned, new_hosts_first)),
-                ["ssh-mldsa44-ed25519"]
-            );
-        }
         let offered = preferred(&pinned, false);
         assert_eq!(names(&offered.key), ["ssh-mldsa44-ed25519"]);
         assert!(offered.host_key_certificates.is_empty());
@@ -1881,27 +1971,31 @@ mod tests {
             certificates: false,
             hybrid: None,
         };
-        for new_hosts_first in [false, true] {
-            let order = host_key_order(&classical, new_hosts_first);
-            assert_eq!(order[0], P256);
-            assert_eq!(order.len(), CLASSICAL_HOST_KEY_TYPES.len());
-            assert!(!order.iter().any(hostkeys::is_hybrid));
-        }
+        let order = preferred(&classical, false).key;
+        assert_eq!(order[0], P256);
+        assert_eq!(order.len(), CLASSICAL_HOST_KEY_TYPES.len());
+        assert!(!order.iter().any(hostkeys::is_hybrid));
 
-        // A new host: the classical types today; the hybrid type first once it may be stored.
+        // A new host: the hybrid type first, then the classical ones in their order. With an
+        // authority trusted for it, its certificates in that order too, which russh asks for
+        // ahead of every plain key: a server with a classical certificate still shows it before
+        // a plain hybrid key it gained since.
         let new = HostKeyTypes::default();
-        assert_eq!(
-            names(&host_key_order(&new, false)),
-            CLASSICAL_HOST_KEY_TYPES
+        let hybrid_first: Vec<&str> = std::iter::once("ssh-mldsa44-ed25519")
+            .chain(CLASSICAL_HOST_KEY_TYPES)
+            .collect();
+        let offered = preferred(&new, false);
+        assert_eq!(names(&offered.key), hybrid_first);
+        assert!(offered.host_key_certificates.is_empty());
+        let with_authority = preferred(
+            &HostKeyTypes {
+                certificates: true,
+                ..Default::default()
+            },
+            false,
         );
-        assert_eq!(
-            names(&host_key_order(&new, true)),
-            std::iter::once("ssh-mldsa44-ed25519")
-                .chain(CLASSICAL_HOST_KEY_TYPES)
-                .collect::<Vec<_>>()
-        );
-        const { assert!(!hostkeys::HYBRID_LINES_WRITTEN) };
-        assert_eq!(names(&preferred(&new, false).key), CLASSICAL_HOST_KEY_TYPES);
+        assert_eq!(names(&with_authority.key), hybrid_first);
+        assert_eq!(names(&with_authority.host_key_certificates), hybrid_first);
 
         // russh knows ssh-mldsa87-p384; no hop ever asks for it.
         assert!(
@@ -1911,12 +2005,7 @@ mod tests {
                 .any(|algorithm| algorithm.as_str() == "ssh-mldsa87-p384")
         );
         for types in [&pinned, &classical, &new] {
-            for new_hosts_first in [false, true] {
-                assert!(
-                    !names(&host_key_order(types, new_hosts_first))
-                        .contains(&"ssh-mldsa87-p384".to_owned())
-                );
-            }
+            assert!(!names(&host_key_order(types)).contains(&"ssh-mldsa87-p384".to_owned()));
         }
     }
 
@@ -2109,9 +2198,10 @@ mod tests {
             assert!(!name.ends_with("-cbc"), "{name} is offered");
             assert!(!matches!(name, "none" | "clear"), "{name} is offered");
         }
-        // Host key types: russh's classical ones, as before hybrid keys were read (ADR-029: a new
-        // host is not asked for one until SpelaionDB reads hybrid lines); compression russh's.
-        assert_eq!(names(&offered.key), CLASSICAL_HOST_KEY_TYPES);
+        // Host key types of a new host: the hybrid one, then russh's classical ones (ADR-029);
+        // compression russh's.
+        assert_eq!(offered.key[0], Algorithm::MlDsa44Ed25519);
+        assert_eq!(names(&offered.key[1..]), CLASSICAL_HOST_KEY_TYPES);
         assert!(offered.host_key_certificates.is_empty());
         assert_eq!(
             strings(&offered.compression),
@@ -2210,6 +2300,7 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             [
+                "ssh-mldsa44-ed25519",
                 "ssh-ed25519",
                 "ecdsa-sha2-nistp256",
                 "ecdsa-sha2-nistp384",

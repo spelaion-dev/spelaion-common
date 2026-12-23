@@ -13,12 +13,17 @@ connections, servers or requests, and nothing here asks the person anything.
 | `vars` | `${user.<name>}`, `${env:<NAME>}` and `$$` |
 | `reference` | What `password = { secret = "…" }` names, and where that is read |
 | `keychain_names` | The name of each entry in the system keychain |
-| `keychain` | The system keychain, behind a trait |
-| `secret_programs` | `op` and `cmd:`, with a time limit |
-| `secret_reading` | A secret, read from where its reference says |
+| `keychain`\* | The system keychain, behind a trait |
+| `secret_programs`\* | `op` and `cmd:`, with a time limit |
+| `secret_reading`\* | A secret, read from where its reference says |
 | `trust` | Snapshots of an item, compared field by field |
 | `known_hosts` | The same for a team's `known_hosts`, entry by entry |
 | `atomic`, `edit` | Replacing a file whole; keeping its comments and order |
+
+\* Only with the feature `secrets`, off unless it is asked for: a crate that only reads the files
+cannot read a secret nor run a program. Cargo turns a feature on for every crate of one build, so a
+product that relies on this builds that crate alone in its CI (`cargo check -p …`), where using
+one of these modules is an error.
 
 ## What a caller must do
 - **Say whether a team folder may run a program** (`TeamPrograms`). There is no default.
@@ -27,8 +32,13 @@ connections, servers or requests, and nothing here asks the person anything.
 - **Decide trust before using anything of a team folder.** Here a snapshot is taken and compared;
   what is an item, and the file of trust, are the product's. An empty table leaves nothing in a
   snapshot, so environment types need one each (`snapshot_of` says why).
-- **Forget a secret with the same two names it is read with** (`forget`, `read_or_move`), or the
-  older entry brings it back.
+- **Forget a secret with the same names it is read with** (`forget`, `read_or_move`, and `look`,
+  which moves nothing), or an older entry brings it back.
+- **Give an old name only if no other folder can have written it.** `older_name` says so for the
+  shared one; for a name a product gave on its own, `only_this_folder` is the same rule. The
+  names a product used are the product's to know.
+- **Keep a folder's root as `FolderRoot::of` gave it.** `FolderRoot::known` takes it back without
+  looking at the disk, so a folder that is gone can still have its entries forgotten.
 - **Expand variables only in text**, never in a secret reference or a command.
 - **Show `ProgramFailure::error_output` only in the person's own window.** A script may write a
   secret there. It is not in the error's message nor in its `{:?}`.

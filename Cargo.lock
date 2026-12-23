@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "spelaion-files"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-native-keyring-store",
  "dbus-secret-service-keyring-store",
@@ -1912,6 +1912,8 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "spelaion-files",
+ "spelaion-secret",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -1922,12 +1924,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "spelaion-secret"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "zeroize",
+]
+
+[[package]]
 name = "spelaion-testing"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "spelaion-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1938,7 +1948,7 @@ dependencies = [
  "ring",
  "russh",
  "rustix",
- "serde",
+ "spelaion-secret",
  "spelaion-testing",
  "tempfile",
  "thiserror 2.0.21",

@@ -17,6 +17,9 @@ targets = [
   "aarch64-apple-darwin",
 ]
 
+# What only a feature brings too: a product may turn it on.
+all-features = true
+
 [advisories]
 # Vulnerabilities and unsoundness are errors, and so are unmaintained crates of the whole
 # graph and yanked versions. An exception goes in `ignore` with its id and reason.

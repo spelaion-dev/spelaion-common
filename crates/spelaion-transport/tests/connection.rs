@@ -960,6 +960,135 @@ async fn one_session_too_many_is_its_own_error_and_the_connection_stays_usable()
     connection.close().await;
 }
 
+/// A program's exit status comes after its last output, and OpenSSH sends the end of file first:
+/// whoever reads a channel as a stream still learns it, and the channel counts until then.
+#[tokio::test]
+async fn a_channel_read_as_a_stream_tells_how_its_program_ended() {
+    let Some(server) = direct() else { return };
+    let (connection, _files) = connected(&server, "program-end").await;
+    let start = async |command: &str| {
+        let mut channel = connection.open_session().await.unwrap();
+        channel.exec(command).await.unwrap();
+        channel.into_stream_and_end().unwrap()
+    };
+    let limit = Duration::from_secs(20);
+
+    // What it reads and writes arrives whole.
+    let (mut stream, end) = start("cat; exit 3").await;
+    let sent: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut got = vec![0; sent.len()];
+    let (mut reading, mut writing) = tokio::io::split(&mut stream);
+    let (read, written) = tokio::time::timeout(limit, async {
+        tokio::join!(reading.read_exact(&mut got), async {
+            writing.write_all(&sent).await?;
+            writing.shutdown().await
+        })
+    })
+    .await
+    .expect("in time");
+    read.unwrap();
+    written.unwrap();
+    assert!(got == sent, "the same bytes");
+    let mut rest = Vec::new();
+    tokio::time::timeout(limit, stream.read_to_end(&mut rest))
+        .await
+        .expect("it ends")
+        .unwrap();
+    assert!(rest.is_empty());
+    drop(stream);
+    assert_eq!(connection.sessions_open(), 1, "its end is still to be read");
+    let status = tokio::time::timeout(limit, end.exit_status()).await;
+    assert_eq!(status.expect("told in time"), Some(3));
+    assert_eq!(connection.sessions_open(), 0);
+
+    // A stream let go before it was read to its end.
+    let (stream, end) = start("exit 127").await;
+    drop(stream);
+    let status = tokio::time::timeout(limit, end.exit_status()).await;
+    assert_eq!(status.expect("told in time"), Some(127));
+
+    // Ended by a signal: it has no status.
+    let (mut stream, end) = start("kill -9 $$").await;
+    tokio::time::timeout(limit, stream.read_to_end(&mut rest))
+        .await
+        .expect("it ends")
+        .unwrap();
+    let status = tokio::time::timeout(limit, end.exit_status()).await;
+    assert_eq!(status.expect("told in time"), None);
+    drop(stream);
+
+    // With nobody to ask, the channel goes with its stream, whatever runs on it.
+    let (stream, end) = start("cat").await;
+    drop(end);
+    assert_eq!(connection.sessions_open(), 1);
+    drop(stream);
+    assert_eq!(connection.sessions_open(), 0);
+    connection.close().await;
+}
+
+/// What a program goes on writing once its stream was dropped is read and thrown away while its
+/// end is kept, asked for or not: unread, it would fill the channel's buffer and stop every
+/// channel of the connection. Once the end is dropped too, nothing goes on reading.
+#[tokio::test]
+async fn an_end_that_is_kept_and_not_asked_for_does_not_stop_the_connection() {
+    let Some(server) = direct() else { return };
+    let (connection, _files) = connected(&server, "program-end-kept").await;
+    let limit = Duration::from_secs(20);
+    let start = async |command: &str| {
+        let mut channel = connection.open_session().await.unwrap();
+        channel.exec(command).await.unwrap();
+        let (mut stream, end) = channel.into_stream_and_end().unwrap();
+        // It is writing.
+        let mut first = [0; 1];
+        let read = tokio::time::timeout(limit, stream.read_exact(&mut first)).await;
+        read.expect("in time").unwrap();
+        (stream, end)
+    };
+    let others_work = async |when: &str| {
+        // Time for a buffer that nobody empties to fill.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let other = tokio::time::timeout(limit, run_when_free(&connection, "echo works")).await;
+        let (out, _) = other.unwrap_or_else(|_| panic!("the connection stopped {when}"));
+        assert_eq!(out, "works\n");
+    };
+
+    // Far more than what a channel's buffer holds, and its status is still told.
+    let (stream, end) = start("head -c 50000000 /dev/zero; exit 3").await;
+    drop(stream);
+    others_work("with an end that nobody asked").await;
+    let status = tokio::time::timeout(limit, end.exit_status()).await;
+    assert_eq!(status.expect("told in time"), Some(3));
+    assert_eq!(connection.sessions_open(), 0);
+
+    // One that never stops writing, let go before it ended, and while its end was awaited.
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    for asked in [false, true] {
+        let before = tasks();
+        let (stream, end) = start("cat /dev/zero").await;
+        drop(stream);
+        others_work("with a program that never ends").await;
+        if asked {
+            let status = tokio::time::timeout(Duration::from_millis(200), end.exit_status()).await;
+            assert!(status.is_err(), "it has not ended");
+        } else {
+            drop(end);
+        }
+        assert_eq!(connection.sessions_open(), 0);
+        let ended = tokio::time::timeout(limit, async {
+            while tasks() > before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        ended.await.expect("nothing goes on reading");
+        others_work("after its end was dropped").await;
+    }
+    connection.close().await;
+}
+
 /// `sessions_open` follows every way a session channel ends: a command the server finished and
 /// closed, a channel closed or dropped here, and an SFTP stream made from a channel, which
 /// counts until the stream is dropped. Forwards never count.

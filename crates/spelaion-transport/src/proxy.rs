@@ -128,6 +128,31 @@ async fn socks4(
             "SOCKS4 cannot send a user id or a host name with a NUL in it".into(),
         ));
     }
+    if user.len() > 255 {
+        return Err((
+            ProxyFailure::Rejected,
+            "the user id is too long for SOCKS4 (at most 255 bytes)".into(),
+        ));
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Err((
+            ProxyFailure::Target,
+            format!(
+                "SOCKS4 cannot reach the IPv6 address {bare}: use a host name, an IPv4 address or \
+                 a SOCKS5 proxy"
+            ),
+        ));
+    }
+    if host.is_empty() || host.len() > 255 {
+        return Err((
+            ProxyFailure::Target,
+            "the host name is empty or too long for SOCKS4a (at most 255 bytes)".into(),
+        ));
+    }
     let mut request = vec![0x04, 0x01];
     request.extend_from_slice(&port.to_be_bytes());
     match host.parse::<std::net::Ipv4Addr>() {
@@ -417,6 +442,51 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// What a SOCKS4 request for `host` fails with, and that not a byte of it was sent.
+    async fn socks4_refusal(host: &str, user: Option<&str>) -> super::Failure {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = proxy.accept().await.unwrap();
+        let answer = async {
+            let mut sent = [0u8; 64];
+            let count = server.read(&mut sent).await.unwrap();
+            drop(server);
+            count
+        };
+        let asked = async {
+            let failure = super::socks4(&mut client, host, 22, user)
+                .await
+                .expect_err("refused");
+            drop(client);
+            failure
+        };
+        let (failure, sent) = tokio::join!(asked, answer);
+        assert_eq!(sent, 0, "{host}: {failure:?}");
+        failure
+    }
+
+    #[tokio::test]
+    async fn socks4_refuses_an_ipv6_address_and_what_is_too_long_without_sending_it() {
+        for host in ["::1", "[2001:db8::7]"] {
+            let (failure, message) = socks4_refusal(host, Some("ops")).await;
+            assert_eq!(failure, crate::ProxyFailure::Target);
+            assert!(
+                message.contains("SOCKS4 cannot reach the IPv6 address"),
+                "{message}"
+            );
+        }
+        let long = "a".repeat(256);
+        let (_, message) = socks4_refusal(&long, None).await;
+        assert!(message.contains("too long for SOCKS4a"), "{message}");
+        let (_, message) = socks4_refusal("web", Some(&long)).await;
+        assert!(message.contains("user id is too long"), "{message}");
+    }
+
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b""), "");

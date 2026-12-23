@@ -9,19 +9,16 @@
 # GitHub reads this file from the base branch: a pull request that changes it is judged by the
 # version already there.
 
-# The transport's authentication: each hop's login, the agents, and reading and making keys.
-/crates/spelaion-transport/src/**/auth*     @petilolz @frglez
-/crates/spelaion-transport/src/agents.rs    @petilolz @frglez
-/crates/spelaion-transport/src/keygen.rs    @petilolz @frglez
-/crates/spelaion-transport/src/ppk.rs       @petilolz @frglez
+# The whole transport: each hop's login and the check of its host key, the agents, reading and
+# making keys, the proxies, and the connection log, which must never hold a password or a
+# passphrase. The file that checks a key (`hostkeys.rs`) and the one that calls it (`route.rs`)
+# matter the same, so no file of it is left out.
+/crates/spelaion-transport/src/             @petilolz @frglez
 
 # SSH host keys: known_hosts, their verification and acceptance.
 /crates/**/*known_hosts*    @petilolz @frglez
 /crates/**/*host_key*       @petilolz @frglez
 /crates/**/*hostkey*        @petilolz @frglez
-
-# The connection log, which must never hold a password or a passphrase.
-/crates/spelaion-transport/src/log.rs       @petilolz @frglez
 
 # Secrets, their references and the keychain's names.
 /crates/**/*secret*         @petilolz @frglez

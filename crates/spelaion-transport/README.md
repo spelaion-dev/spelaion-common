@@ -1,6 +1,6 @@
 # spelaion-transport
 
-A route in (an optional SOCKS5 or HTTP proxy, then SSH hops, each with its own user,
+A route in (an optional SOCKS or HTTP proxy, then SSH hops, each with its own user,
 authentication and host key), an authenticated SSH connection to its last hop, or a byte stream
 to a target behind it, out. It depends on no product. How to work in it is in
 [`docs/transport.md`](../../docs/transport.md).
@@ -55,9 +55,9 @@ Not from SpelaionDB, so not in the table below: nothing to take back there.
   test's own.
 - **SOCKS4 and SOCKS4a** (SSH-126, ROUTE-8): `ProxyKind::Socks4` and `proxy.rs`'s `socks4`
   (an IPv4 address as SOCKS4, a name as SOCKS4a; a user id, never a password, so nothing is
-  asked and a password given is refused). Not yet a network profile's value: SpelaionDB must
-  accept it first (SDB-568). **`tests/socks4.rs`**: testing/docker's SOCKS4 proxy alone, to a
-  name and to an address, and before one hop and two.
+  asked and a password given is refused). An IPv6 address, and a name or user id over 255
+  bytes, are refused before anything is sent, as SpelaionDB's copy does. **`tests/socks4.rs`**:
+  testing/docker's SOCKS4 proxy alone, to a name and to an address, and before one hop and two.
 - **A typed password for the hop's other connections** (SSH-186, ADR-025): `PasswordHop` and
   `Interaction::typed_password`, `typed_password_accepted` and `forget_typed_password`
   (`lib.rs`, default none and nothing kept; `route.rs`'s `Timed` forwards them), and
@@ -115,7 +115,7 @@ of ours each of theirs became, so a diff between the two finds the place.
 | `src/tunnel.rs` | `src/route.rs` |
 | `tests/tunnel.rs` | `tests/route.rs` |
 | `tests/fixtures/ppk/*` | `tests/fixtures/ppk/*`, byte for byte |
-| `spelaion-driver-api/src/secret.rs` | `src/secret.rs` (from SSH-114) |
+| `spelaion-driver-api/src/secret.rs` | `spelaion-secret`'s `src/lib.rs` (from SSH-114) |
 
 ## What was left out
 
@@ -126,7 +126,7 @@ of ours each of theirs became, so a diff between the two finds the place.
   AWS CLI `tests/support/fake_aws.rs`, `tests/ssm.rs`, and its `rustix` and `win32job`
   dependencies).
 - **Kubernetes**: nothing of it was in this crate besides a mention in a comment.
-- **The dependency on the driver API** (`spelaion-driver-api`): `Secret` is this crate's own.
+- **The dependency on the driver API** (`spelaion-driver-api`): `Secret` is `spelaion-secret`'s.
 - **`Tunnel::exec`** with `RemoteExec` and `RemoteSignals`: a command on the last hop for
   SpelaionDB's SQLite over SSH. It is none of what SSH-107 brings (hops, proxies,
   authentication, host keys), and the contract's `Connection::open_session` (SSH-14) replaces
@@ -228,8 +228,8 @@ numbers (`SDB-n`) are kept as they are.
     `agent (OpenSSH agent: none of its 3 keys is <file>; Pageant: not running)`,
     `agent (Pageant: 2 keys refused)`…, where it said `agent`. An agent that cannot list its
     keys says so instead of being skipped in silence.
-- **`src/secret.rs`**: a test that `Secret` does not implement `Serialize` (serde is a
-  dev-dependency for it only).
+- **`Secret`** (now in `spelaion-secret`): a test that it does not implement `Serialize` (serde
+  is a dev-dependency for it only).
 - **`tests/fixtures/ppk/.gitattributes`** keeps the `.ppk` files byte for byte: two of them
   have Windows line endings, which this repository's `* text=auto eol=lf` would rewrite.
   SpelaionDB has the same rule in its root `.gitattributes`.

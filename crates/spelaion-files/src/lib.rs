@@ -5,16 +5,21 @@
 //!   JSON Schemas ([`schemas`]). What a setting means is the product's.
 //! - **Variables** in their values: [`vars`].
 //! - **Secret references** ([`reference`]), the names of the keychain entries they read
-//!   ([`keychain_names`]) and reading them ([`secret_reading`]). Asking the person stays in the
-//!   product.
+//!   ([`keychain_names`]) and, with the feature `secrets`, reading them (`secret_reading`). Asking
+//!   the person stays in the product.
 //! - **Trust**: snapshots, compared field by field ([`trust`], [`known_hosts`]). Each product
 //!   keeps its own file of what it trusts.
 //! - **Writes**: atomic ([`atomic`]), keeping a file's comments and order ([`edit`]).
+//!
+//! Without `secrets`, which is off unless it is asked for, nothing here reaches a keychain or runs
+//! a program. Cargo turns a feature on for every crate of one build: to rely on it being off, a
+//! product also builds the crate that must not have it alone.
 //!
 //! `docs/files.md` says where the two products this came from differed, and what was decided.
 
 pub mod atomic;
 pub mod edit;
+#[cfg(feature = "secrets")]
 pub mod keychain;
 pub mod keychain_names;
 pub mod known_hosts;
@@ -22,9 +27,11 @@ pub mod problem;
 pub mod profiles;
 pub mod reference;
 pub mod schemas;
-mod secret;
+#[cfg(feature = "secrets")]
 mod secret_process;
+#[cfg(feature = "secrets")]
 pub mod secret_programs;
+#[cfg(feature = "secrets")]
 pub mod secret_reading;
 pub mod trust;
 pub mod types;
@@ -32,7 +39,7 @@ pub mod user;
 pub mod vars;
 
 pub use problem::{FileProblem, ProblemKind, ProblemReason};
-pub use secret::Secret;
+pub use spelaion_secret::Secret;
 
 /// The `schema_version` of every shared file: what this version writes, and the newest it reads.
 pub const SCHEMA_VERSION: u32 = 1;
