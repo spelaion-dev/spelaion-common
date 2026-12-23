@@ -1,7 +1,7 @@
 //! Post-quantum hybrid host keys (ADR-029): a host whose `known_hosts` pins its
 //! `ssh-mldsa44-ed25519` key is asked for that key alone and blocks without it, a known
-//! classical host is reached exactly as before, and nothing hybrid is written to a file
-//! SpelaionDB reads while it cannot read such a line.
+//! classical host is reached exactly as before, and a new host is asked for its hybrid key
+//! first, confirmed with it and pinned by it.
 //!
 //! Against testing/docker's hybrid server (its README): OpenSSH 10.6 with only the hybrid host
 //! key (and its certificate from the classical host authority), with the hybrid and a classical
@@ -16,8 +16,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use spelaion_testing as env;
 use spelaion_transport::{
-    AuthMethod, ConnectProblem, Connection, HopSpec, HostInfo, HostKeyVerdict, Interaction,
-    KnownHosts, LogEvent, RouteSpec, Secret, SecretRequest, TransportError, connect_logged,
+    AuthMethod, Connection, HopSpec, HostInfo, HostKeyVerdict, Interaction, KnownHosts, LogEvent,
+    NonInteractive, RouteSpec, Secret, SecretRequest, TransportError, connect_logged,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -163,7 +163,7 @@ struct Attempt {
     host_key: Option<(String, HostKeyVerdict)>,
 }
 
-async fn open(server: &Server, known: &KnownHosts, person: Arc<Person>) -> Attempt {
+async fn open(server: &Server, known: &KnownHosts, person: Arc<dyn Interaction>) -> Attempt {
     let told: Arc<Mutex<Vec<LogEvent>>> = Arc::default();
     let sink = {
         let told = told.clone();
@@ -320,15 +320,92 @@ async fn a_known_classical_host_is_reached_as_before() {
     assert_eq!(Files::read(&files.app()), None);
 }
 
-/// A new host is asked with its classical key and only that is stored (ADR-029, point 2:
-/// SpelaionDB reads the app's file and cannot read a hybrid line yet), though its server has a
-/// hybrid key too. The question does not call that key post-quantum.
+/// A new host whose server has a hybrid key and a classical one is confirmed with the hybrid
+/// key, and that key alone is stored, as the line SpelaionDB reads (ADR-029, point 2). The line
+/// written then does what any hybrid pin does: the next connection asks nothing, and the host
+/// is blocked once its server shows only its classical key.
 #[tokio::test]
-async fn a_new_host_is_confirmed_with_its_classical_key() {
-    let Some(server) = Server::at(env::SSH_HYBRID_BOTH) else {
+async fn a_new_host_is_confirmed_and_pinned_with_its_hybrid_key() {
+    let (Some(server), Some(downgraded)) = (
+        Server::at(env::SSH_HYBRID_BOTH),
+        Server::at(env::SSH_HYBRID_CLASSICAL),
+    ) else {
         return;
     };
     let files = Files::new("new");
+    let person = Arc::new(Person {
+        accepts: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        connected_with(&server, &files.known(), person.clone()).await,
+        "ssh-mldsa44-ed25519"
+    );
+    let asked = person.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].algorithm, "ssh-mldsa44-ed25519");
+    assert!(asked[0].post_quantum);
+    let written = Files::read(&files.app()).expect("the key is stored");
+    assert_eq!(written, server.hybrid_line());
+    assert_eq!(Files::read(&files.user()), None, "the user's file is not");
+
+    // Known now: the same key, and no question.
+    let person = Arc::new(Person::default());
+    assert_eq!(
+        connected_with(&server, &files.known(), person.clone()).await,
+        "ssh-mldsa44-ed25519"
+    );
+    assert!(person.asked().is_empty());
+
+    // The very line the app wrote, for the listener with only the classical key.
+    let line = written.replace(&server.name(), &downgraded.name());
+    Files::write(&files.app(), &line);
+    let person = Arc::new(Person {
+        accepts: true,
+        ..Default::default()
+    });
+    let attempt = open(&downgraded, &files.known(), person.clone()).await;
+    match attempt.result {
+        Err(TransportError::HybridHostKeyMissing { file, line: 1, .. }) => {
+            assert_eq!(file, files.app());
+        }
+        Err(other) => panic!("expected the missing hybrid key to block, got {other}"),
+        Ok(_) => panic!("a host pinned by its hybrid key connected with its classical one"),
+    }
+    assert!(person.asked().is_empty());
+    assert_eq!(Files::read(&files.app()).as_deref(), Some(line.as_str()));
+}
+
+/// A new host whose server has only a hybrid key is reached, confirmed and pinned by it.
+#[tokio::test]
+async fn a_new_host_with_only_a_hybrid_key_is_reached() {
+    let Some(server) = Server::at(env::SSH_HYBRID) else {
+        return;
+    };
+    let files = Files::new("new-hybrid-only");
+    let person = Arc::new(Person {
+        accepts: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        connected_with(&server, &files.known(), person.clone()).await,
+        "ssh-mldsa44-ed25519"
+    );
+    assert_eq!(person.asked().len(), 1);
+    assert_eq!(
+        Files::read(&files.app()).as_deref(),
+        Some(server.hybrid_line().as_str())
+    );
+}
+
+/// A new host whose server has no hybrid key is reached as before: asked for the hybrid type
+/// first, it shows its classical key, which is confirmed, not called post-quantum, and stored.
+#[tokio::test]
+async fn a_new_host_without_a_hybrid_key_is_pinned_by_its_classical_one() {
+    let Some(server) = Server::at(env::SSH_HYBRID_CLASSICAL) else {
+        return;
+    };
+    let files = Files::new("new-classical");
     let person = Arc::new(Person {
         accepts: true,
         ..Default::default()
@@ -347,38 +424,32 @@ async fn a_new_host_is_confirmed_with_its_classical_key() {
     );
 }
 
-/// A new host whose server has only a hybrid key is not reached while such a key cannot be
-/// stored: no host key type in common, no question, and nothing written.
+/// Nothing hybrid is stored without the person: not when they refuse the key, and not on a
+/// connection with nobody to ask, which is what an agent's is (ADR-011).
 #[tokio::test]
-async fn a_new_host_with_only_a_hybrid_key_writes_nothing() {
-    let Some(server) = Server::at(env::SSH_HYBRID) else {
+async fn a_new_hosts_hybrid_key_is_stored_only_when_a_person_accepts_it() {
+    let Some(server) = Server::at(env::SSH_HYBRID_BOTH) else {
         return;
     };
-    let files = Files::new("new-hybrid-only");
-    let person = Arc::new(Person {
-        accepts: true,
-        ..Default::default()
-    });
-    let attempt = open(&server, &files.known(), person.clone()).await;
-    match attempt.result {
-        Err(TransportError::Connect {
-            problem: ConnectProblem::NoCommonAlgorithm(nothing),
-            ..
-        }) => {
-            assert!(
-                nothing.server.contains(&"ssh-mldsa44-ed25519".to_owned()),
-                "{nothing:?}"
-            );
-            assert!(
-                !nothing.ours.iter().any(|name| name.contains("mldsa")),
-                "{nothing:?}"
-            );
-        }
-        Err(other) => panic!("expected no host key type in common, got {other}"),
-        Ok(_) => panic!("a new host was reached with its hybrid key, which cannot be stored"),
+    let files = Files::new("new-refused");
+    let refusing = Arc::new(Person::default());
+    let nobody: Arc<dyn Interaction> = Arc::new(NonInteractive);
+    for nobody_accepts in [refusing.clone(), nobody] {
+        let attempt = open(&server, &files.known(), nobody_accepts).await;
+        assert!(
+            matches!(
+                attempt.result,
+                Err(TransportError::HostKeyRejected { hop: 0, .. })
+            ),
+            "{:?}",
+            attempt.result.err()
+        );
+        assert_eq!(Files::read(&files.app()), None);
+        assert_eq!(Files::read(&files.user()), None);
     }
-    assert!(person.asked().is_empty());
-    assert_eq!(Files::read(&files.app()), None);
+    let asked = refusing.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].algorithm, "ssh-mldsa44-ed25519");
 }
 
 /// A hybrid key's host certificate, signed by testing/docker's classical host authority, is
