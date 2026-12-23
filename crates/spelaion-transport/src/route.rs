@@ -7,23 +7,24 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle};
-use russh::keys::{Algorithm, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PublicKey, PublicKeyOrCertificate};
 use russh::{Preferred, cipher, kex, mac};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::process::Child;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::Secret;
 use crate::auth::authenticate;
 use crate::forwards::Forwards;
+use crate::gained_host_key::{self, Accepted, Announcing, Proven};
 use crate::hostkeys::{self, HostKeyTypes, KnownHosts};
 use crate::log::Log;
 use crate::{
     AlgorithmKind, Algorithms, CommandProblem, ConnectProblem, ConnectionState, HopKeys,
     HopProblem, HopSpec, HostInfo, HostKeyProof, Interaction, KnockSequence, LegacySwitch,
-    LogEvent, Login, NoCommonAlgorithm, ProxySpec, RouteProblem, RouteSpec, RouteStage,
-    SecretRequest, Target, TransportError, Via,
+    LogEvent, Login, NoCommonAlgorithm, ProvenHostKey, ProxySpec, RouteProblem, RouteSpec,
+    RouteStage, SecretRequest, Target, TransportError, Via,
 };
 
 /// How many questions a hop's handshake is waiting on a person to answer. The hop's connect
@@ -129,6 +130,10 @@ impl Interaction for Timed {
 
     async fn forget_typed_password(&self, hop: &crate::PasswordHop) {
         self.inner.forget_typed_password(hop).await;
+    }
+
+    fn gains_host_keys(&self) -> bool {
+        self.inner.gains_host_keys()
     }
 }
 
@@ -363,6 +368,12 @@ pub(crate) struct HopHandler {
     algorithms: Arc<Mutex<Option<Algorithms>>>,
     /// What the host key it accepted proves (AUTH-10, ADR-029); a rekey checks it again.
     host_key: Arc<Mutex<Option<HostKeyProof>>>,
+    /// The key this connection was accepted with, as the server presented it: `russh` asks only
+    /// in the first key exchange.
+    accepted: Accepted,
+    /// Where the first hybrid key the server announces goes, to be proved (ADR-029); `None`
+    /// once one went, and when nobody is there to be offered it.
+    announced: Option<oneshot::Sender<PublicKey>>,
     log: Log,
 }
 
@@ -490,6 +501,8 @@ impl client::Handler for HopHandler {
                 let trusted = proved.is_some();
                 if let Some(proved) = proved {
                     *self.host_key.lock().expect("lock poisoned") = Some(proved);
+                    *self.accepted.lock().expect("lock poisoned") =
+                        Some(Arc::new(hostkeys::Presented::new(key)));
                 }
                 Ok(trusted)
             }
@@ -503,13 +516,24 @@ impl client::Handler for HopHandler {
     /// delays (about 40 ms on Linux) when it has nothing to send (SSH-110). A keepalive carries
     /// the ACK at once. It asks for a reply: `russh` 0.65.4 queues every keepalive as awaiting
     /// one, and a server's reply to a later request (a remote forward's) would otherwise be
-    /// taken for this one's. The keys themselves are not used.
+    /// taken for this one's.
+    ///
+    /// Of the keys, only the first hybrid one is used (ADR-029), and only to ask the server to
+    /// prove it (`gained_host_key::ask`, in a task of its own: awaited here, the proof would
+    /// wait for itself).
     async fn openssh_ext_host_keys_announced(
         &mut self,
-        _keys: Vec<russh::keys::PublicKey>,
+        keys: Vec<PublicKey>,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let _ = session.send_keepalive(true);
+        if let Some(key) = keys
+            .into_iter()
+            .find(|key| hostkeys::is_hybrid(&key.algorithm()))
+            && let Some(announced) = self.announced.take()
+        {
+            let _ = announced.send(key);
+        }
         Ok(())
     }
 
@@ -603,6 +627,10 @@ pub struct Route {
     agent_forwarding: AgentForwarding,
     /// The last hop's X11 forwarding, once asked for (SSH-72).
     x11: X11Slot,
+    /// The hybrid host keys its hops proved, and the tasks that ask for the proofs, which end
+    /// with the route (ADR-029, SSH-219).
+    proven: Proven,
+    _asking: Vec<gained_host_key::Asking>,
 }
 
 impl Route {
@@ -698,6 +726,9 @@ impl Route {
         let x11 = X11Slot::default();
         let mut sessions: Vec<Arc<Handle<HopHandler>>> = Vec::new();
         let mut child = None;
+        let proven = Proven::default();
+        let mut asking_for_keys = Vec::new();
+        let gains_host_keys = ui.gains_host_keys();
 
         for (hop, hop_spec) in spec.hops.iter().enumerate() {
             // The first hop behind a proxy starts once the proxy has let us through.
@@ -710,6 +741,8 @@ impl Route {
             negotiated.push(algorithms.clone());
             let host_key = Arc::new(Mutex::new(None));
             host_keys.push(host_key.clone());
+            let accepted = Arc::new(Mutex::new(None));
+            let (announced_to, announced) = oneshot::channel();
             let outcome = Arc::new(Mutex::new(None));
             // The questions of this hop's handshake (the unknown-host one) wait for the person:
             // their time is not counted against the connect timeout (SpelaionDB's ADR-007).
@@ -732,6 +765,8 @@ impl Route {
                 lifecycle: lifecycle.clone(),
                 algorithms,
                 host_key,
+                accepted: accepted.clone(),
+                announced: gains_host_keys.then_some(announced_to),
                 log: log.clone(),
             };
             log.emit(|| LogEvent::Reaching {
@@ -894,7 +929,23 @@ impl Route {
                 }
             };
             log.emit(|| LogEvent::HopUp { hop });
-            sessions.push(Arc::new(session));
+            let session = Arc::new(session);
+            if gains_host_keys {
+                // Only now that the hop has logged in: before, no announcement is used.
+                asking_for_keys.push(gained_host_key::ask(
+                    Arc::downgrade(&session),
+                    Announcing {
+                        hop,
+                        host: hop_spec.host.clone(),
+                        port: hop_spec.port,
+                        known: known.clone(),
+                        accepted,
+                        announced,
+                    },
+                    proven.clone(),
+                ));
+            }
+            sessions.push(session);
         }
 
         // A hop lost after its own opening, while a later one opened.
@@ -922,6 +973,8 @@ impl Route {
         route.forwards = forwards;
         route.agent_forwarding = agent_forwarding;
         route.x11 = x11;
+        route.proven = proven;
+        route._asking = asking_for_keys;
         Ok(route)
     }
 
@@ -937,7 +990,14 @@ impl Route {
             forwards: Arc::new(Forwards::default()),
             agent_forwarding: AgentForwarding::default(),
             x11: X11Slot::default(),
+            proven: Proven::default(),
+            _asking: Vec::new(),
         }
+    }
+
+    /// The hybrid host keys the route's servers proved so far, and each one more as it is.
+    pub(crate) fn proven_host_keys(&self) -> watch::Receiver<Vec<ProvenHostKey>> {
+        self.proven.subscribe()
     }
 
     /// The route's remote forwards.

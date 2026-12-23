@@ -72,7 +72,8 @@ what was changed.
   showed, keeping every other byte, written beside it and renamed over it; `trust_authority`
   appends one `@cert-authority` line. Both refuse when the app's file is the person's own, and
   take no path: nothing can name another file. Every write of the app's file, `learn`
-  included, holds one lock, so a key learned during a removal is not lost.
+  included, holds one lock (`writing`, not re-entrant: `append_pin` is for a caller that has
+  it), so a key learned during a removal is not lost.
 - A key marked `@revoked` for the host in **any** of those files is
   `TransportError::HostKeyRevoked` (file and line), whatever the others trust: every file is
   read before any decides. A host certificate is trusted when an authority a file trusts for
@@ -168,6 +169,30 @@ what was changed.
     `tests/hybrid_host_keys.rs` change with it.
   `HostInfo::post_quantum` tells the first-use question to say "post-quantum hybrid".
   `tests/hybrid_host_keys.rs` runs against testing/docker's `hybrid` server (OpenSSH 10.6).
+- **A known host gains a hybrid key only by proving it** (ADR-029, SSH-219,
+  `src/gained_host_key.rs`). `HopHandler::openssh_ext_host_keys_announced` passes the first
+  hybrid key announced to a task of the hop's (`gained_host_key::ask`), started once the hop
+  has logged in and ended with the route; awaiting the proof in the handler would wait for
+  itself. The task asks for that key alone, once: russh answers `Ok` to an empty list without
+  asking the server, and one bad signature fails a whole list. Only it makes a
+  `ProvenHostKey` (no public constructor), which `Connection::proven_host_keys()` gives and
+  whose `add()`, the person's click, is the only way to the app's file.
+  - `hostkeys::place_to_gain` says whether a host may gain the key and where, from the files
+    read at that moment: before the proof is asked, after it, and again in `add()` under the
+    lock every write of the file holds. The deciding file must pin the very key the connection
+    was accepted with (an authority's certificate alone is not enough), no file may pin a
+    hybrid key already or revoke either key. The person's own file deciding offers nothing.
+  - Nobody to offer it to (`Interaction::gains_host_keys`, no by default: an agent's, the
+    MCP server's, the command line's), and the server is not even asked. **Forward that method in
+    every wrapper of an `Interaction`** (`Timed`, the core's `KeychainInteraction` and
+    `ServingTyped`), or the person is never offered one.
+  - russh calls `check_server_key` in the first key exchange only, so the connection that
+    gained the key goes on through its later ones, which still show the classical key.
+  - An announcement before the login ends the connection: russh takes no global request then.
+  - A byte stream's route (Telnet, `open_stream`) proves keys too, and nothing shows them.
+  - `tests/gained_host_keys.rs` has an SSH server of its own (`Liar`: curve25519, AES-GCM, any
+    login), since russh's server cannot answer `hostkeys-prove`: each forged, replayed or
+    missing proof leaves the files as they were. The honest way runs against OpenSSH 10.6.
 - **A `known_hosts` line of a key type this build does not read** (SSH-240): `ssh-mldsa87-p384`
   today, or a future type. `Entry::of_unread_type` tells such a line, written well, from a
   broken one: the type it names is none this build reads, and its key decodes to that name

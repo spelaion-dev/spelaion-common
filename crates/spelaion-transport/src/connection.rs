@@ -14,7 +14,8 @@ use crate::log::Log;
 use crate::route::{ByteStream, Route};
 use crate::{
     Algorithms, AnotherConnection, ChannelRequest, ChannelStep, ConnectionState, HopProblem,
-    Interaction, KnownHosts, RouteProblem, RouteSpec, RouteStage, Target, TransportError,
+    Interaction, KnownHosts, ProvenHostKey, RouteProblem, RouteSpec, RouteStage, Target,
+    TransportError,
 };
 use crate::{ChannelKind, LogEvent};
 
@@ -146,6 +147,15 @@ impl Connection {
     /// `None`.
     pub fn hop_keys(&self) -> Vec<Option<crate::HopKeys>> {
         self.inner.route.hop_keys()
+    }
+
+    /// The post-quantum hybrid host keys its hops' servers proved and that nothing pins yet
+    /// (ADR-029): none at first, since a server announces them once the person has logged in
+    /// and each is proved after that. Always none when the interaction it was opened with does
+    /// not gain host keys ([`Interaction::gains_host_keys`]). The receiver keeps nothing of the
+    /// connection alive.
+    pub fn proven_host_keys(&self) -> tokio::sync::watch::Receiver<Vec<ProvenHostKey>> {
+        self.inner.route.proven_host_keys()
     }
 
     /// Where the connection is now.

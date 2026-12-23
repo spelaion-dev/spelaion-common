@@ -120,6 +120,14 @@ pub enum KnownHostsError {
     /// The app's own file is the person's own `known_hosts`, which is never written.
     #[error("{} is your own known_hosts, which the app never writes", file.display())]
     NotTheAppsFile { file: PathBuf },
+    /// A host key the server proved (ADR-029) is not one to add, or not any more: the files
+    /// changed since, or it is not the app's own file that decides for the host. Nothing was
+    /// written.
+    #[error(
+        "the server's post-quantum host key was not added: it is not offered any more, since \
+         what is known of the host has changed"
+    )]
+    NotOffered,
     #[error("{}: {source}", file.display())]
     Io {
         file: PathBuf,
@@ -208,7 +216,7 @@ impl KnownHosts {
     }
 
     /// The app's own file, unless it is the person's own (never written).
-    fn writable(&self) -> Result<&Path, KnownHostsError> {
+    pub(crate) fn writable(&self) -> Result<&Path, KnownHostsError> {
         if let Some(user) = &self.user_file
             && same_file(user, &self.app_file)
         {

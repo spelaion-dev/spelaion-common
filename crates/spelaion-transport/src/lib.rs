@@ -38,6 +38,7 @@ mod agents;
 mod auth;
 mod connection;
 mod forwards;
+mod gained_host_key;
 mod hostkeys;
 mod keygen;
 mod knock;
@@ -64,6 +65,7 @@ pub use agents::{
 pub use connection::{
     ChannelEvent, Connection, RemoteForward, Sent, SessionChannel, connect, connect_logged,
 };
+pub use gained_host_key::{HostKeyPlace, ProvenHostKey};
 pub use hostkeys::{KnownHosts, TeamFile};
 pub use keygen::{
     KdfSetting, KeyCurve, KeyDescription, KeyFileError, KeyFileFormat, KeyFormats, KeyKind,
@@ -524,6 +526,15 @@ pub trait Interaction: Send + Sync {
     /// Hop `hop`'s server refused the password [`Interaction::typed_password`] gave: it is not
     /// to be given again.
     async fn forget_typed_password(&self, _hop: &PasswordHop) {}
+
+    /// Whether a person is there to be offered a post-quantum host key that a known host's
+    /// server proves (ADR-029). Only then is a server asked for a proof, and only then can the
+    /// connection have a [`ProvenHostKey`]. By default no, so a connection of an interaction
+    /// that does not override it (the MCP server's, the command line's, an agent's) never gains
+    /// one.
+    fn gains_host_keys(&self) -> bool {
+        false
+    }
 }
 
 /// The hop a typed password is for: its index (0-based) and the user and host it logs in as,
