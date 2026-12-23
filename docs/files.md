@@ -40,6 +40,9 @@ one of these modules is an error.
 - **Decide trust before using anything of a team folder.** Here a snapshot is taken and compared;
   what is an item, and the file of trust, are the product's. An empty table leaves nothing in a
   snapshot, so environment types need one each (`snapshot_of` says why).
+- **Refuse a secret reference that is not one before taking a snapshot**, when a file has them
+  under another name than `password`. Only there does a snapshot hide the text: anywhere else
+  `secret` may be a key that a person chose, and hiding what it says would hide a change.
 - **Forget a secret with the same names it is read with** (`forget`, `read_or_move`, and `look`,
   which moves nothing), or an older entry brings it back.
 - **Give an old name only if no other folder can have written it.** `older_name` says so for the
