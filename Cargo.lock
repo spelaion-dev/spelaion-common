@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "spelaion-files"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-native-keyring-store",
  "dbus-secret-service-keyring-store",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "spelaion-secret"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "zeroize",
@@ -1933,11 +1933,11 @@ dependencies = [
 
 [[package]]
 name = "spelaion-testing"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "spelaion-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",

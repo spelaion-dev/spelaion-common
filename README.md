@@ -19,12 +19,12 @@ By tag, never by branch. Nothing is published on crates.io.
 
 ```toml
 [dependencies]
-spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
-spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.1.0" }
+spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
+spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
 ```
 
-After `v0.1.0`, a crate that reads secrets asks for them: `features = ["secrets"]` in
-`spelaion-files` ([`docs/files.md`](docs/files.md)).
+A crate that reads secrets asks for them: `features = ["secrets"]` in `spelaion-files`
+([`docs/files.md`](docs/files.md)). `v0.1.0` had no such feature, and always read them.
 
 The product's `deny.toml` allows this one address:
 
