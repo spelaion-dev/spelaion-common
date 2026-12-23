@@ -15,6 +15,7 @@ use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey, PublicKeyOrCertificate};
 
+use crate::gained_host_key::HostKeyPlace;
 use crate::log::Log;
 use crate::{
     CertificateProblem, HopProblem, HostInfo, HostKeyProof, HostKeyVerdict, HostLineProblem,
@@ -126,7 +127,8 @@ enum HostFile {
 }
 
 /// What a server presented in its key exchange.
-struct Presented {
+#[derive(Debug)]
+pub(crate) struct Presented {
     /// The key it proved it holds: a plain key, or the one its certificate certifies.
     key: PublicKey,
     /// Its host certificate, when it presented one.
@@ -134,7 +136,7 @@ struct Presented {
 }
 
 impl Presented {
-    fn new(key: &PublicKeyOrCertificate) -> Self {
+    pub(crate) fn new(key: &PublicKeyOrCertificate) -> Self {
         match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => Self {
                 key: key.clone(),
@@ -144,6 +146,14 @@ impl Presented {
                 key: PublicKey::new(cert.public_key().clone(), ""),
                 certificate: Some(cert.clone()),
             },
+        }
+    }
+
+    /// Its key alone, without the certificate.
+    fn plain(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            certificate: None,
         }
     }
 
@@ -975,6 +985,28 @@ fn proof(contents: &[Read], host: &str, port: u16, presented: &Presented) -> Hos
 /// end gets one first, so no line is joined to another.
 fn learn(file: &Path, host: &str, port: u16, key: &PublicKey) -> std::io::Result<()> {
     let _writing = crate::known_hosts_page::writing();
+    append_pin(file, host, port, key)
+}
+
+/// The line that pins `key` for the host: `host key-type key`, with no comment and no line end.
+pub(crate) fn pin_line(host: &str, port: u16, key: &PublicKey) -> std::io::Result<String> {
+    // `type base64`, without the comment `to_openssh` would add.
+    let openssh = key.to_openssh().map_err(std::io::Error::other)?;
+    let typed_key = openssh
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!("{} {typed_key}", host_name(host, port)))
+}
+
+/// [`learn`], for a caller that holds [`crate::known_hosts_page::writing`].
+pub(crate) fn append_pin(
+    file: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -983,17 +1015,10 @@ fn learn(file: &Path, host: &str, port: u16, key: &PublicKey) -> std::io::Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    // `type base64`, without the comment `to_openssh` would add.
-    let openssh = key.to_openssh().map_err(std::io::Error::other)?;
-    let typed_key = openssh
-        .split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
     let line = format!(
-        "{}{} {typed_key}\n",
+        "{}{}\n",
         if ends_open { "\n" } else { "" },
-        host_name(host, port),
+        pin_line(host, port, key)?,
     );
     // One write of the whole line, in append mode: two connections learning at once do not
     // interleave their lines.
@@ -1002,6 +1027,83 @@ fn learn(file: &Path, host: &str, port: u16, key: &PublicKey) -> std::io::Result
         .append(true)
         .open(file)?
         .write_all(line.as_bytes())
+}
+
+/// Where a known host may gain the hybrid key `gained`, over a connection authenticated with
+/// `accepted` (ADR-029); `None` when it may not. The files are read now, in the order `verify`
+/// reads them, and the first that names the host decides:
+/// - it must pin the very key `accepted` is: not only trust an authority that signed its
+///   certificate, and never another key;
+/// - a file that already pins a hybrid key for the host leaves nothing to gain, even another
+///   hybrid key: that would replace the one pinned;
+/// - a team's file gains it by the team's hand, the app's own by the person's; when the
+///   person's `known_hosts` decides, nothing is offered (it is never written, and a line in the
+///   app's own file would not decide);
+/// - neither key may be revoked in any file, and every file must read.
+pub(crate) fn place_to_gain(
+    known: &KnownHosts,
+    host: &str,
+    port: u16,
+    accepted: &Presented,
+    gained: &PublicKey,
+) -> Option<HostKeyPlace> {
+    if !is_hybrid(&gained.algorithm()) || is_hybrid(&accepted.key.algorithm()) {
+        return None;
+    }
+    let contents = known.read(0, host).ok()?;
+    let mut keys = accepted.revocable();
+    keys.push(gained.key_data());
+    if contents
+        .iter()
+        .any(|read| revoked_in(&read.content, host, port, &keys).is_some())
+    {
+        return None;
+    }
+    let plain = accepted.plain();
+    let pins_it =
+        |read: &Read| check_contents(&read.content, host, port, &plain) == HostFile::Trusted;
+    // Every team's file is checked, as `verify` does; the first that trusts the key decides.
+    let mut team = None;
+    for read in contents.iter().filter(|read| read.team) {
+        match check_contents(&read.content, host, port, accepted) {
+            HostFile::Trusted => team = team.or(Some(read)),
+            HostFile::Unknown => {}
+            HostFile::Changed(_) | HostFile::HybridMissing(_) | HostFile::Refused(..) => {
+                return None;
+            }
+        }
+    }
+    if let Some(read) = team {
+        return pins_it(read).then(|| HostKeyPlace::TeamFile {
+            file: read.file.clone(),
+        });
+    }
+    for read in contents.iter().filter(|read| !read.team) {
+        match check_contents(&read.content, host, port, accepted) {
+            HostFile::Trusted => {
+                let the_apps = read.file == known.app_file && known.writable().is_ok();
+                return (the_apps && pins_it(read)).then_some(HostKeyPlace::AppFile);
+            }
+            HostFile::Unknown => {}
+            HostFile::Changed(_) | HostFile::HybridMissing(_) | HostFile::Refused(..) => {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Whether the app's own file pins `key` for the host.
+pub(crate) fn app_file_pins(known: &KnownHosts, host: &str, port: u16, key: &PublicKey) -> bool {
+    let presented = Presented {
+        key: key.clone(),
+        certificate: None,
+    };
+    read_file(&known.app_file, 0, host).is_ok_and(|content| {
+        content.is_some_and(|content| {
+            check_contents(&content, host, port, &presented) == HostFile::Trusted
+        })
+    })
 }
 
 #[cfg(test)]
