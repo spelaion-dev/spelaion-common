@@ -3,7 +3,7 @@
 //!
 //! What is an item, which fields do not matter and the file the snapshots are kept in are each
 //! product's. A snapshot holds no secret: a shared file holds references, and what is written in
-//! place of one is not copied ([`snapshot_of`]).
+//! place of a password's is not copied ([`snapshot_of`]).
 
 use std::collections::BTreeMap;
 
@@ -49,10 +49,14 @@ pub struct FieldChange {
 ///   each: an environment type with no setting on still limits the person's own waivers, so a
 ///   snapshot of a whole `TypesFile` is not enough. One for each type is, or the product's own
 ///   with every safeguard written even when off.
-/// - **A `{ secret = "…" }` that is not a reference is written as
+/// - **A `password = { secret = "…" }` that is not a reference is written as
 ///   [`crate::reference::NOT_A_REFERENCE`]**: it may be a password written by mistake, and the
 ///   file of trust would keep it. No such text can be used, so nothing is lost by not telling
 ///   one from another.
+/// - **Under any other name the text is kept**: there `secret` may be a key that a person chose,
+///   of a variable or a label, and hiding what it says would hide a change. A caller whose files
+///   have references under other names refuses the text that is not one before it takes a
+///   snapshot.
 pub fn snapshot_of(
     value: &impl Serialize,
     skip: &[&str],
@@ -64,13 +68,20 @@ pub fn snapshot_of(
     let mut snapshot = Snapshot::new();
     for (key, value) in table {
         if !skip.contains(&key.as_str()) {
-            flatten(&key, value, style, &mut snapshot);
+            flatten(&key, &key, value, style, &mut snapshot);
         }
     }
     Ok(snapshot)
 }
 
-fn flatten(prefix: &str, value: toml::Value, style: SnapshotStyle, into: &mut Snapshot) {
+/// `prefix` is the field's whole name, and `name` its last key.
+fn flatten(
+    prefix: &str,
+    name: &str,
+    value: toml::Value,
+    style: SnapshotStyle,
+    into: &mut Snapshot,
+) {
     let first = match (style, &value) {
         (_, toml::Value::Table(_)) => None,
         (SnapshotStyle::Toml, toml::Value::Array(items)) => {
@@ -81,20 +92,28 @@ fn flatten(prefix: &str, value: toml::Value, style: SnapshotStyle, into: &mut Sn
     };
     match (value, first) {
         (toml::Value::Table(mut table), _) => {
-            // Only the exact form of a reference: in any other table, `secret` is a field like
-            // the rest, and hiding what it says would hide a change.
-            if table.len() == 1
+            // Only the exact form of a password's reference, whose field is called `password` in
+            // every shared file: in any other table, `secret` is a field like the rest, and hiding
+            // what it says would hide a change.
+            if name == "password"
+                && table.len() == 1
                 && let Some(toml::Value::String(text)) = table.get_mut("secret")
             {
                 *text = shown_reference(text).to_owned();
             }
             for (key, value) in table {
-                flatten(&format!("{prefix}.{key}"), value, style, into);
+                flatten(&format!("{prefix}.{key}"), &key, value, style, into);
             }
         }
         (toml::Value::Array(items), Some(first)) => {
             for (index, item) in items.into_iter().enumerate() {
-                flatten(&format!("{prefix}.{}", index + first), item, style, into);
+                flatten(
+                    &format!("{prefix}.{}", index + first),
+                    name,
+                    item,
+                    style,
+                    into,
+                );
             }
         }
         (value, _) => {
@@ -274,24 +293,72 @@ mod tests {
 
     #[test]
     fn a_password_in_place_of_its_reference_is_not_kept() {
-        let snapshot = |secret: &str, style| {
-            let text = format!(
-                "schema_version = 1\n[[hops]]\nhost = \"h\"\nuser = \"u\"\npassword = {{ secret = \"{secret}\" }}\n"
-            );
-            let profile = crate::profiles::parse_profile(std::path::Path::new("x"), &text).unwrap();
-            assert!(!format!("{profile:?}").contains("hunter2"));
-            snapshot_of(&profile, &[], style).unwrap()
-        };
-        for style in [SnapshotStyle::Toml, SnapshotStyle::Plain] {
-            for secret in ["hunter2", "hunter2:x", "vault:hunter2", "env:"] {
-                let kept = snapshot(secret, style);
-                assert!(!format!("{kept:?}").contains("hunter2"), "{kept:?}");
-                // It becoming a reference that can be used is a change to review.
-                let used = snapshot("cmd:whoami", style);
-                assert_eq!(changes("x", Some(&kept), Some(&used)).len(), 1);
+        let hop = "[[hops]]\nhost = \"h\"\nuser = \"u\"\n";
+        let proxy =
+            format!("{hop}[proxy]\ntype = \"socks5\"\nhost = \"p\"\nport = 1080\nuser = \"me\"\n");
+        for of in [hop, &proxy] {
+            let snapshot = |secret: &str, style| {
+                let text =
+                    format!("schema_version = 1\n{of}password = {{ secret = \"{secret}\" }}\n");
+                let profile =
+                    crate::profiles::parse_profile(std::path::Path::new("x"), &text).unwrap();
+                assert!(!format!("{profile:?}").contains("hunter2"));
+                snapshot_of(&profile, &[], style).unwrap()
+            };
+            for style in [SnapshotStyle::Toml, SnapshotStyle::Plain] {
+                for secret in ["hunter2", "hunter2:x", "vault:hunter2", "env:"] {
+                    let kept = snapshot(secret, style);
+                    assert!(!format!("{kept:?}").contains("hunter2"), "{kept:?}");
+                    // It becoming a reference that can be used is a change to review.
+                    let used = snapshot("cmd:whoami", style);
+                    assert_eq!(changes("x", Some(&kept), Some(&used)).len(), 1);
+                }
+                // One reference and another are always told apart.
+                assert_ne!(snapshot("env:A", style), snapshot("env:B", style));
             }
-            // One reference and another are always told apart.
-            assert_ne!(snapshot("env:A", style), snapshot("env:B", style));
+        }
+    }
+
+    /// In a table whose keys a person chooses, `secret` is a name like any other: alone or not,
+    /// what it says is kept, so that a change shows.
+    #[test]
+    fn a_free_table_whose_only_key_is_secret_hides_no_change() {
+        let snapshot = |text: &str, style| {
+            let value: toml::Value = toml::from_str(text).unwrap();
+            snapshot_of(&value, &[], style).unwrap()
+        };
+        for (free, toml_field, plain_field) in [
+            ("env = { secret = \"@\" }", "env.secret", "env.secret"),
+            (
+                "[session]\nenv = { secret = \"@\" }",
+                "session.env.secret",
+                "session.env.secret",
+            ),
+            (
+                "[[hops]]\nlabels = { secret = \"@\" }",
+                "hops.1.labels.secret",
+                "hops.0.labels.secret",
+            ),
+            ("[[hops]]\nsecret = \"@\"", "hops.1.secret", "hops.0.secret"),
+        ] {
+            for (style, field, before, after) in [
+                (SnapshotStyle::Toml, toml_field, "\"one\"", "\"two\""),
+                (SnapshotStyle::Plain, plain_field, "one", "two"),
+            ] {
+                assert_eq!(
+                    changes(
+                        "x",
+                        Some(&snapshot(&free.replace('@', "one"), style)),
+                        Some(&snapshot(&free.replace('@', "two"), style)),
+                    ),
+                    [FieldChange {
+                        field: format!("x: {field}"),
+                        before: Some(before.to_owned()),
+                        after: Some(after.to_owned()),
+                    }],
+                    "{free} in {style:?}"
+                );
+            }
         }
     }
 
