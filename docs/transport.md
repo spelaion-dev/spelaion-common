@@ -17,7 +17,8 @@ out and what changed): `Route::connect` opens a chain of hops (or a proxy alone)
 authentication method and the host-key checks, and `Route::stream` gives a byte stream to a
 target behind it. On it (SSH-14, `src/connection.rs`), the contract's `connect` and
 `Connection`: `open_session` gives a `SessionChannel` (a PTY, a shell, a command or a
-subsystem, its output as `ChannelEvent`s, or the channel as a `ByteStream` for SFTP), and
+subsystem, its output as `ChannelEvent`s, or the channel as a `ByteStream` for SFTP, with a
+`ProgramEnd` that tells its exit status, `src/program_end.rs`), and
 `open_direct_tcpip` a `ByteStream`; and `open_stream` (SSH-25, `src/stream.rs`), Telnet's:
 from the last hop, through the proxy alone, or a plain TCP connection, knocked first when the
 route says so, the opened `Route` kept by the stream (`ByteStream::keeping`). `known_hosts`

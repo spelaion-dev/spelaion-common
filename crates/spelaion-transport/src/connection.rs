@@ -11,6 +11,7 @@ use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelOpenFailure};
 
 use crate::log::Log;
+use crate::program_end::ProgramEnd;
 use crate::route::{ByteStream, Route};
 use crate::{
     Algorithms, AnotherConnection, ChannelRequest, ChannelStep, ConnectionState, HopProblem,
@@ -676,6 +677,18 @@ impl SessionChannel {
         // The stream holds the session (and the connection) until it is dropped.
         let slot = self.slot.take();
         Ok(stream.keeping(Arc::new((self._connection.clone(), slot))))
+    }
+
+    /// [`SessionChannel::into_stream`], and what tells how the channel's program ended once the
+    /// stream did: the server says so after the end of file, which is where a stream stops. The
+    /// channel is closed, and stops counting as a session, once both are dropped.
+    pub fn into_stream_and_end(mut self) -> Result<(ByteStream, ProgramEnd), TransportError> {
+        let channel = self.channel.take().ok_or_else(|| self.gone())?;
+        let slot = self.slot.take();
+        Ok(crate::program_end::stream_and_end(
+            channel,
+            (slot, self._connection.clone()),
+        ))
     }
 
     fn channel(&self) -> Result<&Channel<Msg>, TransportError> {

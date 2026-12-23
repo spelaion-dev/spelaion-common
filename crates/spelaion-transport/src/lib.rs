@@ -45,6 +45,7 @@ mod known_hosts_page;
 mod log;
 mod ppk;
 mod problems;
+mod program_end;
 mod proxy;
 mod rfc4716;
 mod route;
@@ -81,6 +82,7 @@ pub use problems::{
     AlgorithmKind, CertificateProblem, ChannelRequest, ChannelStep, CommandProblem, ConnectProblem,
     HopProblem, HostLineProblem, KeyProblem, LegacySwitch, NoCommonAlgorithm, RouteProblem,
 };
+pub use program_end::ProgramEnd;
 pub use route::{ByteStream, Route};
 pub use secret::Secret;
 pub use stream::{open_stream, open_stream_logged};
