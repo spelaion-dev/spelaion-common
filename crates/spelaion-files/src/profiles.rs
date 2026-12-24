@@ -3,6 +3,10 @@
 //!
 //! The format holds every field of every product. One that does not speak a way (`[ssm]`,
 //! `[kubernetes]`) still reads the profile, and refuses it where it would be used.
+//!
+//! **To open a route, take its way from [`ProfileFile::way_to_open`]**: it refuses a profile that
+//! needs a program to run first (`[before]`, [`crate::before`]). To show, check or edit one there
+//! is [`ProfileFile::way_as_written`].
 
 use std::fmt;
 use std::fs;
@@ -14,6 +18,7 @@ use toml_edit::DocumentMut;
 
 use crate::FileOf;
 use crate::atomic::NewFileMode;
+use crate::before::{BeforeNotRun, BeforeProblem, ProfileBefore};
 use crate::edit::{self, SaveError};
 use crate::problem::{FileProblem, ProblemKind, check_version};
 use crate::reference::{SecretReference, shown_reference};
@@ -29,7 +34,10 @@ pub const MAX_KEEPALIVE_COUNT: u32 = 1_000;
 pub const MAX_CONNECT_TIMEOUT: u32 = 600;
 
 /// A network profile: SSH hops, after a proxy or an AWS SSM session, or one of those alone; or a
-/// Kubernetes cluster.
+/// Kubernetes cluster. A program may run before its route opens, or be all there is: it prepares a
+/// direct route.
+// The way is private, so that whoever opens a route meets `[before]`: the test that this does not
+// compile is `ProfileFile::way_to_open`'s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileFile {
@@ -44,16 +52,30 @@ pub struct ProfileFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<ProfileProxy>,
+    proxy: Option<ProfileProxy>,
     /// An AWS SSM session leads to the first hop or, with no hops, to the target itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssm: Option<ProfileSsm>,
+    ssm: Option<ProfileSsm>,
     /// `kubectl port-forward` through a cluster: with no hops, proxy or session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kubernetes: Option<ProfileKubernetes>,
+    kubernetes: Option<ProfileKubernetes>,
+    /// A program run before the route opens, and waited for: **a program the file names**
+    /// ([`ProfileFile::programs`]). It may stand alone: it prepares a direct route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ProfileBefore>,
     /// Hops in order; the last one is the one that reaches the target. None with a proxy or
-    /// a session that reaches it alone, or with Kubernetes.
+    /// a session that reaches it alone, with Kubernetes, or with only a `[before]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hops: Vec<ProfileHop>,
+}
+
+/// What a profile leads through. All of it empty is a direct route, which only a profile with a
+/// `[before]` has.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileWay {
+    pub proxy: Option<ProfileProxy>,
+    pub ssm: Option<ProfileSsm>,
+    pub kubernetes: Option<ProfileKubernetes>,
     pub hops: Vec<ProfileHop>,
 }
 
@@ -213,14 +235,89 @@ impl TryFrom<toml::Value> for PasswordRef {
 }
 
 impl ProfileFile {
+    /// A profile that leads through `way`, with every setting left out.
+    pub fn new(way: ProfileWay) -> Self {
+        let ProfileWay {
+            proxy,
+            ssm,
+            kubernetes,
+            hops,
+        } = way;
+        Self {
+            schema_version: crate::SCHEMA_VERSION,
+            keepalive_interval: None,
+            keepalive_count: None,
+            connect_timeout: None,
+            proxy,
+            ssm,
+            kubernetes,
+            before: None,
+            hops,
+        }
+    }
+
+    /// The way to open this profile's route through. **The only one to open it with**: a profile
+    /// that needs a program to run first is refused, since nothing here runs it, and its route is
+    /// never opened as if it did not say so.
+    ///
+    /// Its fields are not read past this:
+    /// ```compile_fail,E0616
+    /// # let text = "schema_version = 1\n[[hops]]\nhost = \"h\"\nuser = \"u\"\n";
+    /// # let file = std::path::Path::new("x.toml");
+    /// let profile = spelaion_files::profiles::parse_profile(file, text).unwrap();
+    /// let hops = profile.hops;
+    /// ```
+    /// ```
+    /// # let text = "schema_version = 1\n[[hops]]\nhost = \"h\"\nuser = \"u\"\n";
+    /// # let file = std::path::Path::new("x.toml");
+    /// let profile = spelaion_files::profiles::parse_profile(file, text).unwrap();
+    /// let hops = profile.way_to_open().unwrap().hops;
+    /// ```
+    pub fn way_to_open(&self) -> Result<ProfileWay, BeforeNotRun> {
+        match &self.before {
+            Some(before) => Err(BeforeNotRun {
+                program: before.program.clone(),
+            }),
+            None => Ok(self.way_as_written()),
+        }
+    }
+
+    /// The way as the file writes it, to be shown, checked or edited. **Never to open a route**: it
+    /// does not say whether a program has to run first ([`ProfileFile::way_to_open`] does).
+    pub fn way_as_written(&self) -> ProfileWay {
+        ProfileWay {
+            proxy: self.proxy.clone(),
+            ssm: self.ssm.clone(),
+            kubernetes: self.kubernetes.clone(),
+            hops: self.hops.clone(),
+        }
+    }
+
+    /// Leads through `way` from now on. The rest of the profile stays, its `[before]` too.
+    pub fn set_way(&mut self, way: ProfileWay) {
+        let ProfileWay {
+            proxy,
+            ssm,
+            kubernetes,
+            hops,
+        } = way;
+        self.proxy = proxy;
+        self.ssm = ssm;
+        self.kubernetes = kubernetes;
+        self.hops = hops;
+    }
+
     /// The fields of this profile that name a program to run, as its file writes them
-    /// (`hops.1.command`, counted from 1; `ssm.aws`; `kubernetes.kubectl`;
+    /// (`before.program`; `hops.1.command`, counted from 1; `ssm.aws`; `kubernetes.kubectl`;
     /// `kubernetes.kubeconfig`, whose credential plugins run; and each password that is an
     /// `op://` or a `cmd:`). For a team folder, a product either refuses the profile
     /// when there is one, or asks before the first use: whoever can push to the repository
     /// chose the program.
     pub fn programs(&self) -> Vec<String> {
         let mut found = Vec::new();
+        if self.before.is_some() {
+            found.push("before.program".to_owned());
+        }
         let runs = |password: &Option<PasswordRef>| {
             password
                 .as_ref()
@@ -281,6 +378,9 @@ fn check(file: &Path, profile: &ProfileFile) -> Result<(), FileProblem> {
 
 /// What no product accepts in a profile. What one of them cannot use is that product's to refuse.
 fn validate(profile: &ProfileFile) -> Result<(), ProfileProblem> {
+    if let Some(before) = &profile.before {
+        before.check()?;
+    }
     if let Some(kubernetes) = &profile.kubernetes {
         if !profile.hops.is_empty() || profile.proxy.is_some() || profile.ssm.is_some() {
             return Err(ProfileProblem::KubernetesWithOthers);
@@ -307,7 +407,11 @@ fn validate(profile: &ProfileFile) -> Result<(), ProfileProblem> {
         }
         return Ok(());
     }
-    if profile.hops.is_empty() && profile.proxy.is_none() && profile.ssm.is_none() {
+    if profile.hops.is_empty()
+        && profile.proxy.is_none()
+        && profile.ssm.is_none()
+        && profile.before.is_none()
+    {
         return Err(ProfileProblem::NoWay);
     }
     if let Some(ssm) = &profile.ssm {
@@ -470,7 +574,8 @@ pub enum ProfileProblem {
     #[error("{value} has hidden characters")]
     HiddenCharacters { value: ProfileValue },
     #[error(
-        "a network profile needs at least one hop in [[hops]], a [proxy], [ssm] or [kubernetes]"
+        "a network profile needs at least one hop in [[hops]], a [proxy], [ssm], [kubernetes] or \
+         [before]"
     )]
     NoWay,
     #[error("AWS SSM and a [proxy] cannot both lead to the first hop: keep one")]
@@ -498,6 +603,9 @@ pub enum ProfileProblem {
     KeepaliveCount { max: u32 },
     #[error("connect_timeout is in seconds, from 1 to {max}")]
     ConnectTimeout { max: u32 },
+    /// Its `[before]`.
+    #[error(transparent)]
+    Before(#[from] BeforeProblem),
 }
 
 /// A profile file found under a layer's `tunnels/`, read or not.
@@ -577,7 +685,7 @@ pub fn save_profile(file: &Path, profile: &ProfileFile, of: FileOf) -> Result<()
     // `[proxy]` and each `[[hops]]` stay tables; what is inside them (a password reference) is
     // written inline: `password = { secret = "…" }`.
     let root = fresh.as_table_mut();
-    for name in ["proxy", "ssm", "kubernetes"] {
+    for name in ["proxy", "ssm", "kubernetes", "before"] {
         if let Some(table) = root.get_mut(name).and_then(|item| item.as_table_mut()) {
             edit::inline_below(table, &[]);
         }

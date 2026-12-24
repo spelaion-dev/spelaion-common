@@ -3,6 +3,8 @@
 //! - **Formats**, whole: network profiles ([`profiles`]), environment types ([`types`]) and the
 //!   personal `user.toml` ([`user`]), with every field of every product, their checks and their
 //!   JSON Schemas ([`schemas`]). What a setting means is the product's.
+//! - **The program a network profile needs first** ([`before`]): what a file may say of it, and that
+//!   no route opens as if it said nothing. Nothing here runs it.
 //! - **Variables** in their values: [`vars`].
 //! - **Secret references** ([`reference`]), the names of the keychain entries they read
 //!   ([`keychain_names`]) and, with the feature `secrets`, reading them (`secret_reading`). Asking
@@ -18,6 +20,7 @@
 //! `docs/files.md` says where the two products this came from differed, and what was decided.
 
 pub mod atomic;
+pub mod before;
 pub mod edit;
 #[cfg(feature = "secrets")]
 pub mod keychain;
