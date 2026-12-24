@@ -19,8 +19,8 @@ By tag, never by branch. Nothing is published on crates.io.
 
 ```toml
 [dependencies]
-spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
-spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
+spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.3.0" }
+spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.3.0" }
 ```
 
 A crate that reads secrets asks for them: `features = ["secrets"]` in `spelaion-files`
@@ -54,6 +54,7 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 | `crates/spelaion-secret` | SpelaionSSH, `crates/spelaion-transport/src/secret.rs` | the same |
 | `crates/spelaion-files`: `keychain_names`, the time limit of `secret_programs` | SpelaionDB, `crates/spelaion-config`: `accounts`, `identity`, `secrets` | `1057086ca86bec64d7edc53d44bd63c728a996fb` |
 | `crates/spelaion-files`: `secret_process` | SpelaionDB, `crates/spelaion-ssh/src/process_tree.rs` | the same |
+| `crates/spelaion-files`: the load rules of `before` | SpelaionDB, `crates/spelaion-config`: `before`, `model` | `73dc4d56363239aa2d92e1177decfbf94c3cd877` |
 | `crates/spelaion-files/tests/fixtures/shared` | SpelaionDB's files, through SpelaionSSH's `tests/fixtures/spelaiondb` | its `README.md` says |
 
 The transport's code came unchanged; only comments that pointed at SpelaionSSH's documents and the

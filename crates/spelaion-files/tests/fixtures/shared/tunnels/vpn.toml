@@ -1,0 +1,6 @@
+schema_version = 1
+
+[before]
+program = "tailscale"
+args = ["up", "--operator=${user.me}"]
+timeout = 60

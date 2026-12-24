@@ -1,0 +1,14 @@
+# The office network first, then the bastion.
+schema_version = 1
+
+[before]
+# Safe to run twice.
+program = "C:/Program Files/Tailscale/tailscale.exe"   # on every laptop
+args = [
+    "up",   # and nothing else
+    "--accept-routes",
+]
+
+[[hops]]
+host = "bastion"
+user = "ops"

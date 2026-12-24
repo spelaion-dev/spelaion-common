@@ -7,6 +7,7 @@ connections, servers or requests, and nothing here asks the person anything.
 | Module | Holds |
 |---|---|
 | `profiles` | `tunnels/<name>.toml`: read, checked, listed, saved |
+| `before` | A profile's `[before]`: the program to run before its route opens. Read and checked, never run |
 | `types` | `connection-types.toml`: read, checked, saved |
 | `user` | `user.toml`: whole, or only its `[vars]`, which it also edits |
 | `schemas` | Each file's JSON Schema |
@@ -27,11 +28,21 @@ one of these modules is an error.
 
 ## What a caller must do
 - **Say whether a team folder may run a program** (`TeamPrograms`). There is no default.
-  `ProfileFile::programs` lists the rest of what a profile runs: a hop's `command`, `ssm.aws`,
-  `kubernetes.kubectl`, and a `kubeconfig`, whose credential plugins run.
+  `ProfileFile::programs` lists the rest of what a profile runs: `before.program`, a hop's
+  `command`, `ssm.aws`, `kubernetes.kubectl`, and a `kubeconfig`, whose credential plugins run.
+- **Open a route only with `ProfileFile::way_to_open`.** A profile with a `[before]` needs a program
+  to run first, and nothing here runs it: this gives the typed error `BeforeNotRun`, which the
+  product words, instead of the way. The hops, the proxy, `[ssm]` and `[kubernetes]` are not public
+  fields, so no route is opened past it by not knowing. `way_as_written` is for showing, checking
+  and editing; a route opened with it goes where the profile says not to go yet. One with only a
+  `[before]` has an empty way: a direct route, which would reach the target outside the network
+  the program prepares.
 - **Decide trust before using anything of a team folder.** Here a snapshot is taken and compared;
   what is an item, and the file of trust, are the product's. An empty table leaves nothing in a
   snapshot, so environment types need one each (`snapshot_of` says why).
+- **Refuse a secret reference that is not one before taking a snapshot**, when a file has them
+  under another name than `password`. Only there does a snapshot hide the text: anywhere else
+  `secret` may be a key that a person chose, and hiding what it says would hide a change.
 - **Forget a secret with the same names it is read with** (`forget`, `read_or_move`, and `look`,
   which moves nothing), or an older entry brings it back.
 - **Give an old name only if no other folder can have written it.** `older_name` says so for the
@@ -64,3 +75,21 @@ said different things:
 | A folder's path that is not valid text | Written with `�` | The same | Refused: two folders could share a name |
 
 A product that moves here checks the rows where its column and the last one differ.
+
+## `[before]`: a program before the route
+```toml
+[before]
+program = "tailscale"   # a name on the PATH, an absolute path or `~/…`
+args = ["up", "--accept-routes"]
+timeout = 60            # seconds, from 1 to 600; 30 when absent
+```
+
+The format and its load rules are SpelaionDB's (its ADR-076), which runs it: the same file is
+accepted or refused for the same reasons in every product. It goes with any way, or alone. It is in
+the snapshot like every other field, so a pull that adds or changes it is reviewed.
+
+Here it is read, checked, kept when the file is edited, and shown. **Whoever comes to run it** also
+owes what cannot be known when the file loads, as that ADR says: `${user.…}` replaced inside each
+argument and the program judged again after that; never a file inside the team's repository, whose
+content no snapshot holds; an argument list, never a shell; the time limit, for it and all it
+started; and its output never logged nor given to an agent.
