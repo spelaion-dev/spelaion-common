@@ -19,8 +19,8 @@ By tag, never by branch. Nothing is published on crates.io.
 
 ```toml
 [dependencies]
-spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
-spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.2.0" }
+spelaion-transport = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.3.0" }
+spelaion-files = { git = "https://github.com/spelaion-dev/spelaion-common", tag = "v0.3.0" }
 ```
 
 A crate that reads secrets asks for them: `features = ["secrets"]` in `spelaion-files`
