@@ -38,6 +38,8 @@ fn every_profile_loads_and_is_saved_without_a_change() {
             "socks4",
             "ssh-over-ssm",
             "ssm",
+            "vpn",
+            "vpn-then-bastion",
             "with-variable"
         ]
     );
@@ -71,10 +73,12 @@ fn an_edited_profile_changes_only_its_lines() {
     let original = fs::read_to_string(fixtures().join("tunnels/every-field.toml")).unwrap();
     let file = write(dir.path(), "eu.toml", &original);
     let mut profile = parse_profile(&file, &original).unwrap();
-    profile.hops[0].host = "bastion3.example.com".into();
+    let mut way = profile.way_as_written();
+    way.hops[0].host = "bastion3.example.com".into();
+    way.hops[1].auth = vec![AuthMethod::Password];
+    way.hops[1].password = Some(PasswordRef::new("prompt"));
+    profile.set_way(way);
     profile.connect_timeout = Some(30);
-    profile.hops[1].auth = vec![AuthMethod::Password];
-    profile.hops[1].password = Some(PasswordRef::new("prompt"));
     save_profile(&file, &profile, FileOf::Team).unwrap();
     let after = fs::read_to_string(&file).unwrap();
     assert_eq!(
@@ -468,5 +472,6 @@ fn the_schemas_hold_every_field() {
 fn a_socks4_proxy_loads() {
     let text = fs::read_to_string(fixtures().join("tunnels/socks4.toml")).unwrap();
     let profile = parse_profile(Path::new("x"), &text).unwrap();
-    assert_eq!(profile.proxy.unwrap().kind, ProfileProxyKind::Socks4);
+    let way = profile.way_to_open().unwrap();
+    assert_eq!(way.proxy.unwrap().kind, ProfileProxyKind::Socks4);
 }

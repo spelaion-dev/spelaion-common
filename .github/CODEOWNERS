@@ -27,6 +27,8 @@
 /crates/**/*reference*      @petilolz @frglez
 # A password written in a profile is refused here, and the programs it names are listed.
 /crates/spelaion-files/src/profiles.rs      @petilolz @frglez
+# The program a network profile needs before its route opens: what a file may say of it.
+/crates/**/*before*         @petilolz @frglez
 
 # The trust of team folders.
 /crates/**/*trust*          @petilolz @frglez
