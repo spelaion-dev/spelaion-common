@@ -63,6 +63,11 @@ Not from SpelaionDB, so not in the table below: nothing to take back there.
   (`lib.rs`, default none and nothing kept; `route.rs`'s `Timed` forwards them), and
   `auth.rs`'s `with_password`, which tries a kept one before asking and asks once after it is
   refused. `Connection::when_ended` (`connection.rs`). The core keeps and serves the password.
+- **What SpelaionDB's tunnel needs** (SDB-784, its ADR-119): `connect_at` (`connection.rs`), the
+  first hop reached at an address that is not its own and checked under its name (theirs is the
+  SSM session's local end, which only an SSM route could give); `Signal`, `SessionChannel::signal`
+  and `ProgramEnd::signal` (theirs is `RemoteSignals::interrupt`); and `Algorithms::server_mac`.
+  **`tests/first_hop_address.rs`** and **`tests/signals.rs`**, with servers of their own.
 - **`src/knock.rs`** (SSH-121): port knocking, `RouteSpec::knock` (a field SpelaionDB's
   `TunnelSpec` does not have) and `knock`, called by `Route::connect_observed` through
   `knock_first_hop` before the first hop is connected to. **`tests/knock.rs`**: the order and

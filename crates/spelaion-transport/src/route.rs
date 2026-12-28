@@ -461,13 +461,15 @@ impl client::Handler for HopHandler {
         names: &russh::Names,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let mac = names.client_mac.as_ref();
+        // "none" is what russh says when the lists share no MAC and the cipher needs none.
+        let mac = |name: &str| (name != "none").then(|| name.to_string());
         let algorithms = Algorithms {
             kex: names.kex.as_ref().to_string(),
             host_key: names.key.to_string(),
             cipher: names.client_cipher.as_ref().to_string(),
             server_cipher: names.server_cipher.as_ref().to_string(),
-            mac: (mac != "none").then(|| mac.to_string()),
+            mac: mac(names.client_mac.as_ref()),
+            server_mac: mac(names.server_mac.as_ref()),
         };
         self.log.emit(|| LogEvent::Negotiated {
             hop: self.hop,
@@ -591,7 +593,11 @@ enum Shape {
 /// machine connects to: through a proxy it would open the port to everyone behind that proxy,
 /// and around it it would bypass the proxy the person chose; a first hop that is an external
 /// command is reached by that command, not from here. Both are refused.
-async fn knock_first_hop(spec: &RouteSpec, sequence: &KnockSequence) -> Result<(), TransportError> {
+async fn knock_first_hop(
+    spec: &RouteSpec,
+    first_hop_at: Option<&Target>,
+    sequence: &KnockSequence,
+) -> Result<(), TransportError> {
     if spec.proxy.is_some() {
         return Err(TransportError::Route(RouteProblem::KnockThroughProxy));
     }
@@ -601,7 +607,8 @@ async fn knock_first_hop(spec: &RouteSpec, sequence: &KnockSequence) -> Result<(
     if first.command.is_some() {
         return Err(TransportError::Route(RouteProblem::KnockBeforeCommand));
     }
-    crate::knock::knock(&first.host, sequence).await;
+    let host = first_hop_at.map_or(&first.host, |at| &at.host);
+    crate::knock::knock(host, sequence).await;
     Ok(())
 }
 
@@ -652,12 +659,14 @@ impl Route {
         ui: Arc<dyn Interaction>,
         observe: &(dyn Fn(RouteStage) + Send + Sync),
     ) -> Result<Route, TransportError> {
-        Self::connect_logged(spec, known_hosts, ui, observe, Log::default()).await
+        Self::connect_logged(spec, None, known_hosts, ui, observe, Log::default()).await
     }
 
-    /// [`Route::connect_observed`], telling `log` what each hop does (the connection log).
+    /// [`Route::connect_observed`], telling `log` what each hop does (the connection log), and
+    /// with the first hop reached at `first_hop_at`, if given ([`crate::connect_at`]).
     pub(crate) async fn connect_logged(
         spec: &RouteSpec,
+        first_hop_at: Option<&Target>,
         known_hosts: &KnownHosts,
         ui: Arc<dyn Interaction>,
         observe: &(dyn Fn(RouteStage) + Send + Sync),
@@ -670,7 +679,7 @@ impl Route {
             return Err(TransportError::Route(RouteProblem::CommandBehindProxy));
         }
         if let Some(sequence) = &spec.knock {
-            knock_first_hop(spec, sequence).await?;
+            knock_first_hop(spec, first_hop_at, sequence).await?;
         }
         if spec.hops.is_empty() {
             observe(RouteStage::Proxy);
@@ -735,6 +744,13 @@ impl Route {
             if hop > 0 || proxy.is_none() {
                 observe(RouteStage::Hop(hop));
             }
+            // Where this hop is connected to, and nothing else: its key, the questions about it
+            // and its errors go by its own host and port (`hop_spec`).
+            let elsewhere = first_hop_at.filter(|_| hop == 0);
+            let reached = elsewhere.cloned().unwrap_or_else(|| Target {
+                host: hop_spec.host.clone(),
+                port: hop_spec.port,
+            });
             let types = hostkeys::host_key_types(known_hosts, &hop_spec.host, hop_spec.port);
             let config = hop_config(hop, &types);
             let algorithms = Arc::new(Mutex::new(None));
@@ -773,6 +789,7 @@ impl Route {
                 hop,
                 host: hop_spec.host.clone(),
                 port: hop_spec.port,
+                at: elsewhere.cloned(),
                 via: match (hop, &hop_spec.command, &proxy) {
                     (0, Some(command), _) => Via::Command {
                         program: command_words(command)
@@ -793,7 +810,8 @@ impl Route {
             let handshake = async {
                 match (sessions.last(), &hop_spec.command) {
                     (None, Some(command)) => {
-                        let (stream, mut process, stderr) = spawn_command(command, hop_spec, hop)?;
+                        let (stream, mut process, stderr) =
+                            spawn_command(command, &reached, hop_spec, hop)?;
                         match client::connect_stream(config.clone(), stream, handler).await {
                             Ok(session) => {
                                 child = Some(process);
@@ -821,8 +839,8 @@ impl Route {
                         Some(proxy) => {
                             let stream = crate::proxy::connect(
                                 proxy,
-                                &hop_spec.host,
-                                hop_spec.port,
+                                &reached.host,
+                                reached.port,
                                 timeout,
                                 &timed_ui,
                             )
@@ -834,7 +852,7 @@ impl Route {
                         }
                         None => Ok(client::connect(
                             config.clone(),
-                            (hop_spec.host.as_str(), hop_spec.port),
+                            (reached.host.as_str(), reached.port),
                             handler,
                         )
                         .await
@@ -842,8 +860,8 @@ impl Route {
                     },
                     (Some(previous), _) => match previous
                         .channel_open_direct_tcpip(
-                            hop_spec.host.clone(),
-                            hop_spec.port.into(),
+                            reached.host.clone(),
+                            reached.port.into(),
                             "127.0.0.1",
                             0,
                         )
@@ -1696,6 +1714,7 @@ impl Drop for HopProcess {
 
 fn spawn_command(
     command: &str,
+    reached: &Target,
     spec: &HopSpec,
     hop: usize,
 ) -> Result<(CommandStream, HopProcess, CommandStderr), TransportError> {
@@ -1708,7 +1727,7 @@ fn spawn_command(
         .and_then(|words| {
             words
                 .iter()
-                .map(|word| substitute(word, &spec.host, spec.port))
+                .map(|word| substitute(word, &reached.host, reached.port))
                 .collect::<Result<Vec<_>, _>>()
         })
         .map_err(refused)?;
@@ -2244,6 +2263,7 @@ mod tests {
                     cipher: "chacha20-poly1305@openssh.com".into(),
                     server_cipher: "chacha20-poly1305@openssh.com".into(),
                     mac: None,
+                    server_mac: None,
                 },
             }
             .to_string()
@@ -2462,6 +2482,7 @@ mod tests {
             cipher: "aes128-cbc".into(),
             server_cipher: "aes128-cbc".into(),
             mac: Some("hmac-sha1".into()),
+            server_mac: Some("hmac-sha1".into()),
         };
         assert_eq!(
             algorithms.legacy(),
@@ -2473,6 +2494,7 @@ mod tests {
             cipher: "chacha20-poly1305@openssh.com".into(),
             server_cipher: "chacha20-poly1305@openssh.com".into(),
             mac: None,
+            server_mac: None,
         };
         assert!(modern.legacy().is_empty());
         // Each direction's cipher is agreed on its own: a legacy one in either is named.
@@ -2486,6 +2508,45 @@ mod tests {
             ..modern
         };
         assert_eq!(to_the_server.legacy(), ["aes256-cbc"]);
+    }
+
+    /// The connection log says the MAC once when both directions agreed the same, and each
+    /// one's when they did not.
+    #[test]
+    fn the_connection_log_tells_the_mac_of_each_direction() {
+        let said = |mac: Option<&str>, server_mac: Option<&str>| {
+            let line = crate::log::LogEvent::Negotiated {
+                hop: 0,
+                server: "SSH-2.0-OpenSSH_10.0".into(),
+                algorithms: Algorithms {
+                    kex: "curve25519-sha256".into(),
+                    host_key: "ssh-ed25519".into(),
+                    cipher: "aes256-ctr".into(),
+                    server_cipher: "aes256-ctr".into(),
+                    mac: mac.map(Into::into),
+                    server_mac: server_mac.map(Into::into),
+                },
+            }
+            .to_string();
+            let (_, after) = line.split_once("cipher aes256-ctr").expect("the cipher");
+            let (macs, _) = after.split_once(" (key exchange").expect("the exchange");
+            macs.to_string()
+        };
+        let (sha256, sha512) = (Some("hmac-sha2-256"), Some("hmac-sha2-512"));
+        assert_eq!(said(None, None), "");
+        assert_eq!(said(sha256, sha256), ", MAC hmac-sha2-256");
+        assert_eq!(
+            said(sha256, sha512),
+            ", MAC hmac-sha2-256 (from the server hmac-sha2-512)"
+        );
+        assert_eq!(
+            said(None, sha512),
+            ", MAC none (from the server hmac-sha2-512)"
+        );
+        assert_eq!(
+            said(sha256, None),
+            ", MAC hmac-sha2-256 (from the server none)"
+        );
     }
 
     #[test]

@@ -14,7 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use crate::connection::{SessionSlot, Shared, Signal};
 use crate::route::ByteStream;
+use crate::{ChannelStep, TransportError};
 
 /// The wait for a channel's next message, which gives the channel's reading side back.
 type Next = Pin<Box<dyn Future<Output = (ChannelReadHalf, Option<ChannelMsg>)> + Send>>;
@@ -28,18 +30,18 @@ fn next(mut channel: ChannelReadHalf) -> Next {
 
 /// A channel that is closed on the server once neither its stream nor its [`ProgramEnd`] is
 /// left: closed at the stream's end, the server may never send the exit status.
-struct Open<K> {
-    channel: Option<ChannelWriteHalf<Msg>>,
-    /// What must live as long as the channel. Declared last: the close is sent before the
-    /// connection can go.
-    _keep: K,
+struct Open {
+    channel: Arc<ChannelWriteHalf<Msg>>,
+    /// Counts the channel as a session while it is open.
+    _slot: Option<SessionSlot>,
+    /// Declared last: the close is sent before the connection can go.
+    connection: Arc<Shared>,
 }
 
-impl<K> Drop for Open<K> {
+impl Drop for Open {
     fn drop(&mut self) {
-        if let Some(channel) = self.channel.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let channel = self.channel.clone();
             runtime.spawn(async move {
                 // A connection that is down has nothing left to close.
                 let _ = channel.close().await;
@@ -68,13 +70,23 @@ async fn read_to_status(mut unread: Next, mut told: oneshot::Sender<Option<u32>>
 
 /// How the program of a channel ended, asked once its stream ended or was dropped. While it is
 /// kept, the channel stays open, and what the program goes on writing with no stream left is
-/// read and thrown away, asked for or not; dropping it asks nothing.
+/// read and thrown away, asked for or not; dropping it asks nothing. It is also how the program
+/// is sent a signal while its channel is a stream.
 pub struct ProgramEnd {
     status: oneshot::Receiver<Option<u32>>,
-    _open: Arc<dyn std::any::Any + Send + Sync>,
+    open: Arc<Open>,
 }
 
 impl ProgramEnd {
+    /// Sends `signal` to the program: [`crate::SessionChannel::signal`], for a channel that is
+    /// now a stream. It gets in the way of nothing the stream is reading or writing.
+    pub async fn signal(&self, signal: Signal) -> Result<(), TransportError> {
+        let connection = &self.open.connection;
+        connection.usable()?;
+        let sent = self.open.channel.signal(signal.sig()).await;
+        sent.map_err(|e| connection.failed(ChannelStep::Send, &e))
+    }
+
     /// The program's exit status; `None` when the channel closes without one (a signal ended
     /// it, or the connection went). It waits for the stream to end and then for the server,
     /// which may never tell: the caller sets the limit. Output nobody read is thrown away.
@@ -83,16 +95,19 @@ impl ProgramEnd {
     }
 }
 
-/// `channel` as a stream, and what tells how its program ended. `keep` lives as long as either.
+/// `channel` as a stream, and what tells how its program ended. Its slot and its connection live
+/// as long as either.
 pub(crate) fn stream_and_end(
     channel: Channel<Msg>,
-    keep: impl Send + Sync + 'static,
+    slot: Option<SessionSlot>,
+    connection: Arc<Shared>,
 ) -> (ByteStream, ProgramEnd) {
     let (reading, writing) = channel.split();
     let writer = writing.make_writer();
     let open = Arc::new(Open {
-        channel: Some(writing),
-        _keep: keep,
+        channel: Arc::new(writing),
+        _slot: slot,
+        connection,
     });
     let (told, status) = oneshot::channel();
     let stream = Stream {
@@ -105,10 +120,7 @@ pub(crate) fn stream_and_end(
     };
     (
         ByteStream::new(stream).keeping(open.clone()),
-        ProgramEnd {
-            status,
-            _open: open,
-        },
+        ProgramEnd { status, open },
     )
 }
 
