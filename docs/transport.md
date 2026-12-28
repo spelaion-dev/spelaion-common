@@ -57,8 +57,21 @@ what was changed.
   a russh server of the test's own that offers only that one.
 - Each direction's cipher is agreed on its own (russh 0.66): `Algorithms::cipher` is what this
   app sends, `server_cipher` what the server sends, and `legacy()` names a legacy one in
-  either.
+  either. So is each direction's MAC (`mac`, `server_mac`), but a cipher that authenticates
+  itself (AES-GCM, ChaCha20-Poly1305) uses none, whatever name is there: look at the cipher
+  before showing it. The `Negotiated` event of the connection log gives them for each hop as it
+  logs in, before the route is open and even if it then fails.
 - Only `direct-tcpip` is asked of a hop that is not the last, never a shell.
+- **A first hop reached at another address** (`connect_at`): its route says who the hop is, and
+  `first_hop_at` only where to connect, for a caller whose own program already leads there (a
+  tunnel's local end, such as `127.0.0.1:50122`). The key is looked up, asked about, learned and
+  refused under the hop's own host and port, **never under the address**: a key pinned for the
+  address does not make the hop known, and an address that changes each time asks nothing again.
+  Errors, `HostInfo` and `RouteStage` name the hop; the connection log says both. In `route.rs`,
+  `hop_spec` is the identity and `reached` is the address, which goes to whatever leads there: a
+  TCP connection, the proxy, a command's `%h` and `%p`, the knock. The hops after the first do
+  not change. It gives a `Connection`; a route with only a proxy has no hop to name.
+  `tests/first_hop_address.rs` tries to pass one for the other.
 - `open_stream_logged` is `open_stream` telling the connection log, as `connect_logged` does
   (SSH-156).
 - Every hop's key is checked, not only the server's. A changed key is
@@ -113,6 +126,16 @@ what was changed.
   channel's own messages and returns `Sent::FarEnded` on an exit status, a signal or the close,
   keeping what arrived for `next`. Tested in `tests/connection.rs`: 8 MiB to
   `head -c 100 > /dev/null`, and the same to `wc -c`.
+- **A signal to a running command** (`Signal`: `INT`, `TERM` or `KILL`):
+  `SessionChannel::signal`, or `ProgramEnd::signal` once the channel is a stream. It reaches the
+  command of that channel and no other. SSH answers nothing to it, so `Ok` is "sent": what tells
+  that the command ended is its end (`ChannelEvent::ExitSignal` or `ExitStatus`,
+  `ProgramEnd::exit_status`), under a limit of the caller's. OpenSSH delivers signals since 7.9;
+  a server that does not says nothing. For a command that ended it does nothing. It needs no room
+  in the input's window, but **somebody must go on reading the output**: while a channel's output
+  is full and unread, russh sends nothing on that connection, a signal included. Send it once
+  `exec` answered: before, there is no command to get it. `tests/signals.rs` has a server that
+  hands over what it is sent; `tests/connection.rs` tries it on real programs.
 - A `SessionChannel` closes on the server however it ends: `close`, or dropped (its close is
   sent from a task). A `Connection` is a handle: the route closes on `close`, or when every
   handle **and every channel or stream opened on it** is dropped; a channel keeps its

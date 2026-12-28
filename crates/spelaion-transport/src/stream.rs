@@ -41,8 +41,15 @@ pub async fn open_stream_logged(
     if route.hops.is_empty() && route.proxy.is_none() {
         return direct(route, target).await;
     }
-    let opened =
-        Route::connect_logged(route, known_hosts, interaction, &observer, Log::to(log)).await?;
+    let opened = Route::connect_logged(
+        route,
+        None,
+        known_hosts,
+        interaction,
+        &observer,
+        Log::to(log),
+    )
+    .await?;
     let stream = opened
         .stream_within(target, route.options.connect_timeout)
         .await?;

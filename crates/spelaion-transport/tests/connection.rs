@@ -23,7 +23,7 @@ use spelaion_testing as env;
 use spelaion_transport::{
     AnotherConnection, AuthMethod, ChannelEvent, Connection, ConnectionState, HopSpec, HostInfo,
     Interaction, KnownHosts, NonInteractive, RouteSpec, RouteStage, Secret, SecretRequest, Sent,
-    SessionChannel, Target, TeamFile, TransportError, connect,
+    SessionChannel, Signal, Target, TeamFile, TransportError, connect,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1086,6 +1086,84 @@ async fn an_end_that_is_kept_and_not_asked_for_does_not_stop_the_connection() {
         ended.await.expect("nothing goes on reading");
         others_work("after its end was dropped").await;
     }
+    connection.close().await;
+}
+
+/// A running command is interrupted as Ctrl+C would, and one that does not catch the signal
+/// ends by it; what runs on another channel of the connection goes on.
+#[tokio::test]
+async fn a_running_command_is_signalled_and_no_other() {
+    let Some(server) = direct() else { return };
+    let (connection, _files) = connected(&server, "signals").await;
+    let start = async |command: &str| {
+        let mut channel = connection.open_session().await.unwrap();
+        channel.exec(command).await.unwrap();
+        channel
+    };
+    // Without what the shell says on its error output of the `sleep` the signal also ended.
+    let next = async |channel: &mut SessionChannel| loop {
+        let event = tokio::time::timeout(LIMIT, channel.next()).await;
+        let event = event.expect("in time").expect("the channel is open");
+        if !matches!(event, ChannelEvent::Stderr(_)) {
+            return event;
+        }
+    };
+    let mut other = start("cat").await;
+
+    // One that catches it goes on, and says so.
+    let mut catches = start(
+        "trap 'echo caught' INT; trap 'echo bye; exit 7' TERM; echo ready; \
+         while :; do sleep 0.05; done",
+    )
+    .await;
+    assert_eq!(
+        next(&mut catches).await,
+        ChannelEvent::Data(b"ready\n".to_vec())
+    );
+    for (signal, said) in [
+        (Signal::Interrupt, "caught\n"),
+        (Signal::Interrupt, "caught\n"),
+        (Signal::Terminate, "bye\n"),
+    ] {
+        catches.signal(signal).await.unwrap();
+        assert_eq!(
+            next(&mut catches).await,
+            ChannelEvent::Data(said.as_bytes().to_vec())
+        );
+    }
+    let mut ended = Vec::new();
+    while let Some(event) = tokio::time::timeout(LIMIT, catches.next()).await.unwrap() {
+        ended.push(event);
+    }
+    assert!(ended.contains(&ChannelEvent::ExitStatus(7)), "{ended:?}");
+
+    // As a stream, with its input full: the command reads none of it, and the signal is not
+    // stuck behind what waits for room.
+    let (mut stream, end) = start("echo ready; exec sleep 600")
+        .await
+        .into_stream_and_end()
+        .unwrap();
+    let mut ready = [0; 6];
+    let read = tokio::time::timeout(LIMIT, stream.read_exact(&mut ready)).await;
+    read.expect("in time").unwrap();
+    let (mut reading, mut writing) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        let _ = writing.write_all(&vec![0; 16 << 20]).await;
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!writer.is_finished(), "the input is full");
+    end.signal(Signal::Kill).await.unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(LIMIT, reading.read_to_end(&mut rest)).await;
+    read.expect("it ended").unwrap();
+    writer.abort();
+
+    // The other never noticed.
+    other.write(b"still here").await.unwrap();
+    assert_eq!(
+        next(&mut other).await,
+        ChannelEvent::Data(b"still here".to_vec())
+    );
     connection.close().await;
 }
 

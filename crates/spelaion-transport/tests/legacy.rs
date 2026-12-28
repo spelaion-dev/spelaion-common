@@ -176,6 +176,7 @@ async fn every_legacy_algorithm_is_reached_on_its_own() {
         let used = connection.algorithms().expect("a key exchange was made");
         assert_eq!(used.cipher, cipher, "{used:?}");
         assert!(used.mac.is_some(), "a CBC cipher needs a MAC: {used:?}");
+        assert_eq!(used.server_mac, used.mac, "in each direction: {used:?}");
         assert_eq!(used.legacy(), [cipher], "{used:?}");
         connection.close().await;
     }

@@ -1,4 +1,5 @@
-//! Which key exchange a connection agrees, and whether it says it is post-quantum (AUTH-10).
+//! Which key exchange a connection agrees, and whether it says it is post-quantum (AUTH-10);
+//! and the MAC of each direction.
 //!
 //! Against testing/docker (its README): the target as it is (OpenSSH 10, whose first choice is
 //! `mlkem768x25519-sha256`), the same server offering only `sntrup761x25519-sha512` (as
@@ -162,18 +163,15 @@ impl russh::server::Handler for Open {
     }
 }
 
-/// A russh server on this machine that offers only the key exchange `kex`, and the
-/// `known_hosts` line that pins its host key, written in `dir`.
-async fn server_offering(kex: russh::kex::Name, dir: &Dir) -> (u16, PathBuf) {
+/// A russh server on this machine that offers `preferred`, the route to it, and the
+/// `known_hosts` file that pins its host key, written in `dir`.
+async fn server_offering(preferred: russh::Preferred, dir: &Dir) -> (RouteSpec, PathBuf) {
     let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = Arc::new(russh::server::Config {
         keys: vec![host_key.clone()],
-        preferred: russh::Preferred {
-            kex: vec![kex].into(),
-            ..russh::Preferred::DEFAULT
-        },
+        preferred,
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
@@ -192,7 +190,20 @@ async fn server_offering(kex: russh::kex::Name, dir: &Dir) -> (u16, PathBuf) {
     let public: Vec<&str> = public.split_whitespace().take(2).collect();
     let file = dir.0.join(format!("known_hosts_{port}"));
     std::fs::write(&file, format!("[127.0.0.1]:{port} {}\n", public.join(" "))).unwrap();
-    (port, file)
+    let route = RouteSpec {
+        hops: vec![HopSpec {
+            host: "127.0.0.1".into(),
+            port,
+            user: "someone".into(),
+            auth: vec![AuthMethod::Password],
+            identity_file: None,
+            password: Some(Secret::new("anything")),
+            command: None,
+            certificate: None,
+        }],
+        ..Default::default()
+    };
+    (route, file)
 }
 
 /// Each post-quantum exchange this app offers that testing/docker's OpenSSH does not offer on
@@ -205,21 +216,33 @@ async fn every_post_quantum_exchange_openssh_lacks_is_agreed_on_its_own() {
         russh::kex::MLKEM768NISTP256_SHA256,
         russh::kex::MLKEM1024NISTP384_SHA384,
     ] {
-        let (port, known_hosts) = server_offering(kex, &dir).await;
-        let route = RouteSpec {
-            hops: vec![HopSpec {
-                host: "127.0.0.1".into(),
-                port,
-                user: "someone".into(),
-                auth: vec![AuthMethod::Password],
-                identity_file: None,
-                password: Some(Secret::new("anything")),
-                command: None,
-                certificate: None,
-            }],
-            ..Default::default()
+        let preferred = russh::Preferred {
+            kex: vec![kex].into(),
+            ..russh::Preferred::DEFAULT
         };
+        let (route, known_hosts) = server_offering(preferred, &dir).await;
         let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
         assert_post_quantum(&algorithms, &line, kex.as_ref());
     }
+}
+
+/// The MAC of each direction is told. No server here, nor OpenSSH's, takes a list for each
+/// direction, so two that differ are only tried in the log's text (`route.rs`).
+#[tokio::test]
+async fn the_mac_of_each_direction_is_told() {
+    let dir = Dir::new("mac");
+    let preferred = russh::Preferred {
+        cipher: vec![russh::cipher::AES_256_CTR].into(),
+        mac: vec![russh::mac::HMAC_SHA512].into(),
+        ..russh::Preferred::DEFAULT
+    };
+    let (route, known_hosts) = server_offering(preferred, &dir).await;
+    let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+    let hmac = Some("hmac-sha2-512");
+    assert_eq!(algorithms.mac.as_deref(), hmac, "{algorithms:?}");
+    assert_eq!(algorithms.server_mac.as_deref(), hmac, "{algorithms:?}");
+    assert!(
+        line.contains("cipher aes256-ctr, MAC hmac-sha2-512 ("),
+        "{line}"
+    );
 }

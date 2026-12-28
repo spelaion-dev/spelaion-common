@@ -35,7 +35,15 @@ pub async fn connect(
     interaction: Arc<dyn Interaction>,
     observer: impl Fn(RouteStage) + Send + Sync + 'static,
 ) -> Result<Connection, TransportError> {
-    open(route, known_hosts, interaction, observer, Log::default()).await
+    open(
+        route,
+        None,
+        known_hosts,
+        interaction,
+        observer,
+        Log::default(),
+    )
+    .await
 }
 
 /// [`connect`], telling `log` what each hop does as it happens, and what the connection does
@@ -47,11 +55,37 @@ pub async fn connect_logged(
     observer: impl Fn(RouteStage) + Send + Sync + 'static,
     log: impl Fn(LogEvent) + Send + Sync + 'static,
 ) -> Result<Connection, TransportError> {
-    open(route, known_hosts, interaction, observer, Log::to(log)).await
+    let log = Log::to(log);
+    open(route, None, known_hosts, interaction, observer, log).await
+}
+
+/// [`connect_logged`], with the route's first hop reached at `first_hop_at` and not at its own
+/// host and port: the local end of a tunnel to it that another program opened (OpenSSH's
+/// `HostKeyAlias`, the other way round: here the hop keeps its name and the address is apart).
+///
+/// Only where it is connected to changes. The hop is still the one [`RouteSpec::hops`] names:
+/// its key is checked, asked about and learned under its own host and port, **never under
+/// `first_hop_at`**, and the errors name it. So a key pinned for the local address says nothing
+/// of the hop, and a new local port each time asks nothing again.
+///
+/// Whatever leads to the first hop is given the address: the route's proxy is asked for it, the
+/// hop's command has it as `%h` and `%p`, and the ports are knocked there. The hops after it are
+/// reached as ever.
+pub async fn connect_at(
+    route: &RouteSpec,
+    first_hop_at: &Target,
+    known_hosts: &KnownHosts,
+    interaction: Arc<dyn Interaction>,
+    observer: impl Fn(RouteStage) + Send + Sync + 'static,
+    log: impl Fn(LogEvent) + Send + Sync + 'static,
+) -> Result<Connection, TransportError> {
+    let (at, log) = (Some(first_hop_at), Log::to(log));
+    open(route, at, known_hosts, interaction, observer, log).await
 }
 
 async fn open(
     route: &RouteSpec,
+    first_hop_at: Option<&Target>,
     known_hosts: &KnownHosts,
     interaction: Arc<dyn Interaction>,
     observer: impl Fn(RouteStage) + Send + Sync + 'static,
@@ -63,8 +97,15 @@ async fn open(
     let hop = route.hops.len() - 1;
     let host = last.host.clone();
     let (port, user) = (last.port, last.user.clone());
-    let opened =
-        Route::connect_logged(route, known_hosts, interaction, &observer, log.clone()).await?;
+    let opened = Route::connect_logged(
+        route,
+        first_hop_at,
+        known_hosts,
+        interaction,
+        &observer,
+        log.clone(),
+    )
+    .await?;
     Ok(Connection {
         inner: Arc::new(Shared {
             route: opened,
@@ -81,7 +122,7 @@ async fn open(
 
 /// What a connection's handles and channels share. The route closes when the last of them is
 /// dropped.
-struct Shared {
+pub(crate) struct Shared {
     route: Route,
     /// The last hop, which channels are opened on (0-based) and its host, for messages.
     hop: usize,
@@ -111,12 +152,33 @@ impl Shared {
             },
         }
     }
+
+    /// The error for a channel step russh failed at: the connection's own end when that was the
+    /// cause, else what russh said.
+    pub(crate) fn failed(&self, step: ChannelStep, error: &russh::Error) -> TransportError {
+        match self.route.usable() {
+            Err(down) => down,
+            Ok(()) => TransportError::Hop {
+                hop: self.hop,
+                host: self.host.clone(),
+                problem: HopProblem::Channel {
+                    step,
+                    detail: error.to_string(),
+                },
+            },
+        }
+    }
+
+    /// Why nothing can go through the connection, if it cannot.
+    pub(crate) fn usable(&self) -> Result<(), TransportError> {
+        self.route.usable()
+    }
 }
 
 /// One session channel counted in [`Connection::sessions_open`], from the moment the server
 /// opened it until it is closed (by us or by the server) or dropped. A stream made from the
 /// channel keeps it until the stream is dropped.
-struct SessionSlot(Arc<AtomicUsize>);
+pub(crate) struct SessionSlot(Arc<AtomicUsize>);
 
 impl SessionSlot {
     fn take(sessions: &Arc<AtomicUsize>) -> Self {
@@ -360,20 +422,9 @@ impl Connection {
         )
     }
 
-    /// The error for a channel that could not open: the connection's own end when that was the
-    /// cause, else what russh said.
+    /// The error for a channel that could not open ([`Shared::failed`]).
     fn failed(&self, step: ChannelStep, error: &russh::Error) -> TransportError {
-        match self.inner.route.usable() {
-            Err(down) => down,
-            Ok(()) => TransportError::Hop {
-                hop: self.inner.hop,
-                host: self.inner.host.clone(),
-                problem: HopProblem::Channel {
-                    step,
-                    detail: error.to_string(),
-                },
-            },
-        }
+        self.inner.failed(step, error)
     }
 }
 
@@ -405,6 +456,27 @@ pub enum ChannelEvent {
         core_dumped: bool,
         message: String,
     },
+}
+
+/// A signal for the command running on a session channel ([`SessionChannel::signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// `INT`: stop what it is doing, as Ctrl+C in a terminal. A program may catch it and go on.
+    Interrupt,
+    /// `TERM`: end. A program may catch it, to tidy up first.
+    Terminate,
+    /// `KILL`: ended by the system, whatever it was doing.
+    Kill,
+}
+
+impl Signal {
+    pub(crate) fn sig(self) -> russh::Sig {
+        match self {
+            Self::Interrupt => russh::Sig::INT,
+            Self::Terminate => russh::Sig::TERM,
+            Self::Kill => russh::Sig::KILL,
+        }
+    }
 }
 
 /// What [`SessionChannel::send`] did with its bytes.
@@ -676,6 +748,19 @@ impl SessionChannel {
         sent.map_err(|e| self.failed(ChannelStep::Resize, &e))
     }
 
+    /// Sends `signal` to the command started on this channel, and to no other. SSH has no answer
+    /// for it: `Ok` says it was sent, never that the command got it, nor that it ended. OpenSSH
+    /// delivers it since 7.9, to everything the command started; a server that does not ignores
+    /// it, and so does one whose command has just ended.
+    ///
+    /// It does not wait for the input to be read. It does wait, as everything on the
+    /// connection does, while the output of one of its channels is full and nobody reads it.
+    pub async fn signal(&self, signal: Signal) -> Result<(), TransportError> {
+        self._connection.usable()?;
+        let sent = self.channel()?.signal(signal.sig()).await;
+        sent.map_err(|e| self.failed(ChannelStep::Send, &e))
+    }
+
     /// Sends `data` to the standard input (or the terminal).
     pub async fn write(&self, data: &[u8]) -> Result<(), TransportError> {
         let sent = self.channel()?.data(data).await;
@@ -816,13 +901,14 @@ impl SessionChannel {
 
     /// [`SessionChannel::into_stream`], and what tells how the channel's program ended once the
     /// stream did: the server says so after the end of file, which is where a stream stops. The
-    /// channel is closed, and stops counting as a session, once both are dropped.
+    /// channel is closed, and stops counting as a session, once both are dropped. The program is
+    /// sent signals through the second ([`ProgramEnd::signal`]).
     pub fn into_stream_and_end(mut self) -> Result<(ByteStream, ProgramEnd), TransportError> {
         let channel = self.channel.take().ok_or_else(|| self.gone())?;
         let slot = self.slot.take();
+        let connection = self._connection.clone();
         Ok(crate::program_end::stream_and_end(
-            channel,
-            (slot, self._connection.clone()),
+            channel, slot, connection,
         ))
     }
 
@@ -846,17 +932,7 @@ impl SessionChannel {
     }
 
     fn failed(&self, step: ChannelStep, error: &russh::Error) -> TransportError {
-        match self._connection.route.usable() {
-            Err(down) => down,
-            Ok(()) => TransportError::Hop {
-                hop: self.hop,
-                host: self.host.clone(),
-                problem: HopProblem::Channel {
-                    step,
-                    detail: error.to_string(),
-                },
-            },
-        }
+        self._connection.failed(step, error)
     }
 
     /// Waits for the server's answer to a request just sent (`sent`), keeping whatever else
