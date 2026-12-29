@@ -461,15 +461,13 @@ impl client::Handler for HopHandler {
         names: &russh::Names,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        // "none" is what russh says when the lists share no MAC and the cipher needs none.
-        let mac = |name: &str| (name != "none").then(|| name.to_string());
         let algorithms = Algorithms {
             kex: names.kex.as_ref().to_string(),
             host_key: names.key.to_string(),
             cipher: names.client_cipher.as_ref().to_string(),
             server_cipher: names.server_cipher.as_ref().to_string(),
-            mac: mac(names.client_mac.as_ref()),
-            server_mac: mac(names.server_mac.as_ref()),
+            mac: mac_used(&names.client_cipher, &names.client_mac),
+            server_mac: mac_used(&names.server_cipher, &names.server_mac),
         };
         self.log.emit(|| LogEvent::Negotiated {
             hop: self.hop,
@@ -1387,6 +1385,24 @@ const MAC_ORDER: &[mac::Name] = &[
     mac::HMAC_SHA1_ETM,
     mac::HMAC_SHA1,
 ];
+
+/// The MAC that one direction of a hop's traffic uses, `None` where its cipher authenticates
+/// itself: russh still names one both lists share, which is not used.
+fn mac_used(cipher: &cipher::Name, mac: &mac::Name) -> Option<String> {
+    (!authenticates_itself(cipher)).then(|| mac.as_ref().to_string())
+}
+
+/// Whether `cipher` is authenticated encryption, which needs no MAC. Every other one a hop
+/// offers, with the `legacy_algorithms` switch or without it, needs one
+/// (`a_mac_is_told_only_with_a_cipher_that_needs_one` classifies each cipher russh has).
+fn authenticates_itself(cipher: &cipher::Name) -> bool {
+    [
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_128_GCM,
+    ]
+    .contains(cipher)
+}
 
 /// The key exchanges the `legacy_algorithms` switch adds for the route's server (ADR-019), after
 /// every modern one: SHA-1 Diffie-Hellman, as old equipment still speaks it.
@@ -2510,8 +2526,49 @@ mod tests {
         assert_eq!(to_the_server.legacy(), ["aes256-cbc"]);
     }
 
-    /// The connection log says the MAC once when both directions agreed the same, and each
-    /// one's when they did not.
+    /// Each cipher russh has, by its whole name: one it gains is in neither list, and fails
+    /// here until it is put in one.
+    #[test]
+    fn a_mac_is_told_only_with_a_cipher_that_needs_one() {
+        let authenticated = [
+            "chacha20-poly1305@openssh.com",
+            "aes256-gcm@openssh.com",
+            "aes128-gcm@openssh.com",
+        ];
+        let with_a_mac = [
+            "aes256-ctr",
+            "aes192-ctr",
+            "aes128-ctr",
+            "aes256-cbc",
+            "aes192-cbc",
+            "aes128-cbc",
+            "3des-cbc",
+        ];
+        // No encryption at all: russh knows them, and a hop never offers them.
+        let never_offered = ["clear", "none"];
+        let offered = preferred(&HostKeyTypes::default(), true).cipher;
+        for cipher in cipher::ALL_CIPHERS {
+            let name = cipher.as_ref();
+            if never_offered.contains(&name) {
+                assert!(!offered.contains(cipher), "{name}");
+                continue;
+            }
+            assert_ne!(
+                authenticated.contains(&name),
+                with_a_mac.contains(&name),
+                "{name} must be classified"
+            );
+            let told = with_a_mac.contains(&name).then_some("hmac-sha2-256");
+            assert_eq!(
+                mac_used(cipher, &mac::HMAC_SHA256).as_deref(),
+                told,
+                "{name}"
+            );
+        }
+    }
+
+    /// The connection log says the MAC once when both directions agreed the same, each one's
+    /// when they did not, and nothing of a direction that uses none.
     #[test]
     fn the_connection_log_tells_the_mac_of_each_direction() {
         let said = |mac: Option<&str>, server_mac: Option<&str>| {
@@ -2541,11 +2598,11 @@ mod tests {
         );
         assert_eq!(
             said(None, sha512),
-            ", MAC none (from the server hmac-sha2-512)"
+            ", MAC hmac-sha2-512 (only from the server)"
         );
         assert_eq!(
             said(sha256, None),
-            ", MAC hmac-sha2-256 (from the server none)"
+            ", MAC hmac-sha2-256 (only to the server)"
         );
     }
 

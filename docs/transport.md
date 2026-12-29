@@ -57,10 +57,10 @@ what was changed.
   a russh server of the test's own that offers only that one.
 - Each direction's cipher is agreed on its own (russh 0.66): `Algorithms::cipher` is what this
   app sends, `server_cipher` what the server sends, and `legacy()` names a legacy one in
-  either. So is each direction's MAC (`mac`, `server_mac`), but a cipher that authenticates
-  itself (AES-GCM, ChaCha20-Poly1305) uses none, whatever name is there: look at the cipher
-  before showing it. The `Negotiated` event of the connection log gives them for each hop as it
-  logs in, before the route is open and even if it then fails.
+  either. So is each direction's MAC (`mac`, `server_mac`): `None` where that direction's
+  cipher authenticates itself (AES-GCM, ChaCha20-Poly1305), which uses none. The
+  `Negotiated` event of the connection log gives them for each hop as it logs in, before the
+  route is open and even if it then fails.
 - Only `direct-tcpip` is asked of a hop that is not the last, never a shell.
 - **A first hop reached at another address** (`connect_at`): its route says who the hop is, and
   `first_hop_at` only where to connect, for a caller whose own program already leads there (a

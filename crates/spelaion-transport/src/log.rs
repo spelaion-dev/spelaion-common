@@ -162,13 +162,19 @@ impl fmt::Display for LogEvent {
                 if algorithms.server_cipher != algorithms.cipher {
                     write!(f, " (from the server {})", algorithms.server_cipher)?;
                 }
-                let (mac, server_mac) = (&algorithms.mac, &algorithms.server_mac);
-                if mac.is_some() || server_mac.is_some() {
-                    write!(f, ", MAC {}", mac.as_deref().unwrap_or("none"))?;
-                }
-                if server_mac != mac {
-                    let server_mac = server_mac.as_deref().unwrap_or("none");
-                    write!(f, " (from the server {server_mac})")?;
+                // Nothing of a direction that uses none: its cipher authenticates itself.
+                match (&algorithms.mac, &algorithms.server_mac) {
+                    (None, None) => {}
+                    (Some(mac), Some(server_mac)) if mac == server_mac => {
+                        write!(f, ", MAC {mac}")?;
+                    }
+                    (Some(mac), Some(server_mac)) => {
+                        write!(f, ", MAC {mac} (from the server {server_mac})")?;
+                    }
+                    (Some(mac), None) => write!(f, ", MAC {mac} (only to the server)")?,
+                    (None, Some(server_mac)) => {
+                        write!(f, ", MAC {server_mac} (only from the server)")?;
+                    }
                 }
                 if algorithms.post_quantum_key_exchange() {
                     write!(f, " (post-quantum key exchange)")?;
