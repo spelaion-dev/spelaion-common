@@ -56,7 +56,8 @@ one of these modules is an error.
 - **Read secrets off the async runtime**: the calls block, a program for up to 30 seconds.
 - **Stopped at its limit, a program ends with all it started**, through its process group or its
   job object, and nothing is stopped by an id that may be another program's. If Windows refuses
-  the job, only the program itself is stopped. One that ends on its own leaves what it started.
+  the job, only the program itself is stopped, and the failure is `ProgramHow::PartlyStopped`:
+  say that what it started may still be running. One that ends on its own leaves what it started.
 
 ## Where the two products differed
 The code is SpelaionSSH's, checked against SpelaionDB's, which writes these files. Where they
