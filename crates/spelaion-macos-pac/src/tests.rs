@@ -50,6 +50,14 @@ fn an_ipv6_address_goes_in_brackets_however_it_comes() {
     );
 }
 
+/// Files compare text, and `API.Test` is the same server as `api.test`: a browser tells it so.
+#[test]
+fn a_host_is_told_in_lower_case() {
+    assert_eq!(told(Scheme::Https, "API.Test", 443), "https://api.test/");
+    let server = |host| Server::new(Scheme::Https, host, 443);
+    assert_eq!(server("API.Test"), server("api.test"));
+}
+
 /// The host is the only text a caller gives, so it is the only way for more than a server to get
 /// through.
 #[test]

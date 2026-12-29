@@ -85,8 +85,8 @@ pub(crate) fn ask(number: usize, file: &str, server: &Server) -> Result<Asked, P
     let source =
         unsafe { CFNetworkExecuteProxyAutoConfigurationURL(&file, &server, arrived, &mut context) };
     let source = source.ok_or(PacError::NotRun)?;
-    // SAFETY: the header marks the result `CF_RETURNS_RETAINED`: it is a live source, and one count
-    // of it is ours to let go.
+    // SAFETY: the header marks the result `CF_RETURNS_RETAINED` (Xcode 26's; older ones say it in
+    // words): it is a live source, and one count of it is ours to let go.
     let source = unsafe { CFRetained::from_raw(source) };
     run_loop.add_source(Some(&source), Some(&mode()));
     Ok(Asked(source))

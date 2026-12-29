@@ -65,6 +65,19 @@ fn a_file_that_names_an_http_proxy() {
     );
 }
 
+/// macOS gives it the port 80, whatever the scheme of the server is.
+#[test]
+fn a_file_that_names_an_http_proxy_with_no_port() {
+    assert_eq!(
+        for_answer("PROXY p.test", &https()),
+        Ok(vec![http("p.test", 80)])
+    );
+    assert_eq!(
+        for_answer("PROXY p.test", &plain()),
+        Ok(vec![http("p.test", 80)])
+    );
+}
+
 /// A proxy spoken to over TLS: macOS does not know it, and says nothing at all.
 #[test]
 fn a_file_that_names_an_https_proxy_is_an_error() {
@@ -250,6 +263,10 @@ fn the_file_is_told_the_server_and_no_more() {
     };
     assert_eq!(
         seen(Scheme::Https, "api.test", 443),
+        Ok(vec![http("https---api.test-.and.api.test", 1)])
+    );
+    assert_eq!(
+        seen(Scheme::Https, "API.Test", 443),
         Ok(vec![http("https---api.test-.and.api.test", 1)])
     );
     assert_eq!(

@@ -10,7 +10,8 @@
 //! - **Nobody waits past the limit** the caller gives. [`ask`] returns at once, and
 //!   [`Answer::wait`] is where to wait. One thread serves every question, however many there are.
 //! - **A failure is an error, never [`Proxy::Directly`]**: a file that cannot be downloaded, that
-//!   fails, that never ends, or that names something that is not understood.
+//!   fails or that never ends. So is one that names something that is not understood, as far as
+//!   macOS lets it be seen: the first two points below say where it does not.
 //!
 //! # What macOS does not say
 //! - It leaves out of the list what it does not know (`HTTPS`, `SOCKS5`, a misspelt word) without
@@ -18,7 +19,9 @@
 //!   knows, only that is seen: `HTTPS proxy.test:443; DIRECT` comes as [`Proxy::Directly`] alone.
 //! - It cuts the address of a proxy at its first `:`, and reads the port as far as its digits go.
 //!   What that makes of an IPv6 proxy, or of one with a password, is almost always an error here,
-//!   but `fd00:470::1:3128` comes as the host `fd00` and the port 470. It is never "directly".
+//!   and never "directly", but it can be another proxy. `fd00:470::1:3128` comes as the host `fd00`
+//!   and the port 470, and `me:1234secret@proxy.test:3128` as the host `me` and the port 1234:
+//!   **the start of a password**. Whoever shows or writes a [`Proxy`] has to count on that.
 //! - It does not stop a file that never ends when nobody waits for it any more: its own process
 //!   goes on running it, and keeps about 2 KiB in this one for each question left without an
 //!   answer.
@@ -67,7 +70,8 @@ impl Server {
             .and_then(|host| host.strip_suffix(']'));
         let host = match bare.unwrap_or(host).parse::<Ipv6Addr>() {
             Ok(address) => format!("[{address}]"),
-            Err(_) if is_name(host) => host.to_owned(),
+            // As a browser tells it: files compare text.
+            Err(_) if is_name(host) => host.to_ascii_lowercase(),
             Err(_) => return Err(PacError::NotAServer),
         };
         if port == 0 {
@@ -109,7 +113,8 @@ fn is_name(host: &str) -> bool {
 pub enum Proxy {
     /// With no proxy, because the file says so.
     Directly,
-    /// An HTTP proxy, spoken to in the clear, whatever the scheme of the server is.
+    /// An HTTP proxy, spoken to in the clear, whatever the scheme of the server is. When the file
+    /// names no port, macOS says 80.
     Http { host: String, port: u16 },
     /// A SOCKS proxy. macOS takes `SOCKS` for version 5.
     Socks5 { host: String, port: u16 },
