@@ -11,6 +11,9 @@
 //! it, and `taskkill` ended whoever had been given its id since (SpelaionDB's SDB-807). When
 //! Windows refuses a job, only the program itself is stopped, through its handle. What it started
 //! is left running: the only ways to it are its id and its parent's, and neither is safe.
+//!
+//! **Nothing is said to be stopped that may still run.** A program that runs as another user
+//! (`sudo`) is not ours to end: the stop gives it up after [`STOP_WAIT`] and says so.
 
 use std::io;
 use std::process::{Child, Command};
@@ -147,7 +150,7 @@ impl ProcessTree {
         #[cfg(unix)]
         {
             self.group
-                .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
+                .is_some_and(|group| is_left(rustix::process::test_kill_process_group(group)))
         }
         #[cfg(windows)]
         {
@@ -168,12 +171,17 @@ impl ProcessTree {
 
     /// Stops the program, which is reaped, and everything it started, and waits until all are
     /// gone (at most [`STOP_WAIT`]). Never touches the program's outputs. Says whether all are gone:
-    /// never when Windows refused the jobs, since what it started is not looked for then.
+    /// `false` when any could not be ended, and always when Windows refused the jobs, since what
+    /// it started is not looked for then.
     ///
-    /// On Unix the program must not have been reaped before, or what it left is not stopped.
-    pub(crate) fn stop(&mut self, child: &mut Child) -> bool {
+    /// On Unix the program must not have been reaped before, or what it left is not stopped. One
+    /// that could not be ended is reaped once it ends, and its id may be another program's from
+    /// then on. Only a stop kills by it, and there is no second one: it takes the [`Child`].
+    pub(crate) fn stop(&mut self, mut child: Child) -> bool {
         self.kill();
-        let _ = child.kill();
+        if !refused() {
+            let _ = child.kill();
+        }
         let deadline = Instant::now() + STOP_WAIT;
         #[cfg(unix)]
         while matches!(self.ended(), Ok(false)) && Instant::now() < deadline {
@@ -181,20 +189,30 @@ impl ProcessTree {
         }
         // What it started while it was being killed. Before it is reaped, while its id is its own.
         self.kill();
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        let mut reap = || !matches!(child.try_wait(), Ok(None));
+        let mut reaped = reap();
+        while !reaped && Instant::now() < deadline {
             std::thread::sleep(POLL);
+            reaped = reap();
         }
         while self.alive() && Instant::now() < deadline {
             std::thread::sleep(POLL);
+        }
+        #[cfg(unix)]
+        if !reaped {
+            reap_later(child);
         }
         #[cfg(windows)]
         if self.jobs.is_none() {
             return false;
         }
-        !self.alive()
+        reaped && !self.alive()
     }
 
     fn kill(&mut self) {
+        if refused() {
+            return;
+        }
         #[cfg(unix)]
         if let Some(group) = self.group
             && self.ended().is_ok()
@@ -218,6 +236,31 @@ impl ProcessTree {
     }
 }
 
+/// What asking a group for a signal says of it. One that may not be sent any (`sudo` runs as
+/// another user) is there all the same.
+#[cfg(unix)]
+fn is_left(asked: rustix::io::Result<()>) -> bool {
+    asked != Err(rustix::io::Errno::SRCH)
+}
+
+/// Waits for a program that could not be ended, on a thread of its own: `std` leaves one that is
+/// dropped unreaped until the app closes. Without a thread for it, so does this.
+#[cfg(unix)]
+fn reap_later(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("reap-program".into())
+        .spawn(move || child.wait());
+}
+
+/// Whether a test asks for a system that refuses to end a program, as one that runs as another
+/// user.
+fn refused() -> bool {
+    #[cfg(test)]
+    return tests::REFUSED.get();
+    #[cfg(not(test))]
+    false
+}
+
 #[cfg(all(test, windows))]
 impl ProcessTree {
     /// As if Windows had refused its jobs. The program is still in them, and they end nothing.
@@ -227,11 +270,36 @@ impl ProcessTree {
 }
 
 #[cfg(test)]
+impl ProcessTree {
+    /// [`ProcessTree::stop`] on a system that refuses to end any of it.
+    pub(crate) fn refusing<T>(stop: impl FnOnce() -> T) -> T {
+        tests::REFUSED.set(true);
+        let stopped = stop();
+        tests::REFUSED.set(false);
+        stopped
+    }
+
+    /// Ends what a test left running.
+    pub(crate) fn clean_up(&mut self) {
+        self.kill();
+        let deadline = Instant::now() + STOP_WAIT;
+        while self.alive() && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::path::Path;
     use std::process::Stdio;
 
     use super::*;
+
+    thread_local! {
+        pub(super) static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// How long something that must happen is waited for, on a busy machine.
     const ENOUGH: Duration = Duration::from_secs(20);
@@ -358,7 +426,7 @@ mod tests {
         let mut command = Command::new("sleep");
         command.arg("120").stdin(Stdio::null());
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let (mut child, mut tree) = ProcessTree::spawn(&mut command).unwrap();
+        let (child, mut tree) = ProcessTree::spawn(&mut command).unwrap();
         let program = tree.group.unwrap();
         let not_ended = vec![Some(false); 20];
 
@@ -371,7 +439,7 @@ mod tests {
         kill_process(program, Signal::STOP).unwrap();
         assert_eq!(looks(&tree, &child, &['T']), not_ended, "suspended again");
         let start = Instant::now();
-        assert!(tree.stop(&mut child), "something was left");
+        assert!(tree.stop(child), "something was left");
         assert!(start.elapsed() < STOP_WAIT);
     }
 
@@ -386,6 +454,39 @@ mod tests {
         assert!(tree.ended().is_err(), "it was reaped");
     }
 
+    /// "Not permitted" was taken for "gone": a `sudo` that went on was said to be stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_that_may_not_be_signalled_is_still_there() {
+        use rustix::io::Errno;
+        assert!(is_left(Ok(())));
+        assert!(is_left(Err(Errno::PERM)));
+        assert!(!is_left(Err(Errno::SRCH)));
+    }
+
+    /// `std` reaps no child that is dropped: it stayed until the app closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_could_not_be_stopped_is_reaped_when_it_ends() {
+        let mut command = Command::new("sleep");
+        command.arg("60").stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let (child, mut tree) = ProcessTree::spawn(&mut command).unwrap();
+        let start = Instant::now();
+        let stopped = ProcessTree::refusing(|| tree.stop(child));
+        let took = start.elapsed();
+        assert!(!stopped && tree.alive(), "nothing ended it");
+        assert!(took < STOP_WAIT * 2, "it was waited for: {took:?}");
+        assert_eq!(tree.ended().ok(), Some(false), "it goes on, not reaped");
+        // It runs, so its id is still its own.
+        let _ = rustix::process::kill_process(tree.group.unwrap(), rustix::process::Signal::KILL);
+        let deadline = Instant::now() + ENOUGH;
+        while tree.ended().is_ok() {
+            assert!(Instant::now() < deadline, "it was never reaped");
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// `taskkill` ends a process with the code 1, and a job that is closed, with 0. By their ids,
     /// `taskkill` ended other programs that had been given them since (SDB-807).
     #[cfg(windows)]
@@ -397,8 +498,7 @@ mod tests {
         assert!(appears(&dir.path().join("started"), ENOUGH));
         tree.kill();
         assert_eq!(child.wait().unwrap().code(), Some(0));
-        tree.stop(&mut child);
-        assert!(!tree.alive(), "a process of the tree outlived the stop");
+        assert!(tree.stop(child), "a process of the tree outlived the stop");
         assert!(!appears(&dir.path().join("late"), LATE), "what it started");
     }
 
@@ -408,13 +508,16 @@ mod tests {
     #[test]
     fn with_no_job_nothing_is_stopped_by_an_id() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut child, tree) = ProcessTree::spawn(&mut starts_another(dir.path(), false)).unwrap();
+        use winsafe::{HPROCESS, co};
+        let (child, tree) = ProcessTree::spawn(&mut starts_another(dir.path(), false)).unwrap();
         let mut tree = tree.with_no_job();
         assert!(appears(&dir.path().join("started"), ENOUGH));
+        let program = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, child.id()).unwrap();
         let started = Instant::now();
-        tree.stop(&mut child);
+        assert!(!tree.stop(child), "what it started is not looked for");
         assert!(started.elapsed() < STOP_WAIT, "{:?}", started.elapsed());
-        assert!(matches!(child.try_wait(), Ok(Some(_))), "it was stopped");
+        let ended = program.WaitForSingleObject(Some(0));
+        assert_eq!(ended, Ok(co::WAIT::OBJECT_0), "it was stopped");
         assert!(
             appears(&dir.path().join("late"), ENOUGH),
             "looked for by id"
@@ -426,12 +529,11 @@ mod tests {
     #[test]
     fn what_a_program_starts_at_once_does_not_escape_its_jobs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = ProcessTree::start(&mut starts_another(dir.path(), false)).unwrap();
+        let child = ProcessTree::start(&mut starts_another(dir.path(), false)).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         let mut tree = ProcessTree::holding(&child).unwrap();
         assert!(appears(&dir.path().join("started"), ENOUGH), "it runs");
-        tree.stop(&mut child);
-        assert!(!tree.alive(), "a process of the tree outlived the stop");
+        assert!(tree.stop(child), "a process of the tree outlived the stop");
         assert!(!appears(&dir.path().join("late"), LATE), "one escaped");
     }
     /// A job counts no process that is ending, which still holds its ports and files for a moment:
@@ -461,7 +563,7 @@ mod tests {
                 .filter_map(|id| HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, id).ok())
                 .collect();
             assert!(!left.is_empty(), "it goes on without its parent");
-            tree.stop(&mut child);
+            assert!(tree.stop(child));
             for process in left {
                 let ended = process.WaitForSingleObject(Some(0));
                 assert_eq!(ended, Ok(co::WAIT::OBJECT_0), "it was still ending");
