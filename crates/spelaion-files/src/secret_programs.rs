@@ -35,11 +35,12 @@ pub enum ProgramHow {
     Exited { program: String, status: String },
     #[error("`{program}` did not finish within {} seconds and was stopped", limit.as_secs())]
     TimedOut { program: String, limit: Duration },
-    /// As [`ProgramHow::TimedOut`], but what it started could not be stopped with it: Windows
-    /// refused to hold them together, or they did not end in time.
+    /// As [`ProgramHow::TimedOut`], but it, or something it started, was not stopped, or that
+    /// cannot be told: it runs as another user (`sudo`), it did not end in time, or Windows
+    /// refused to hold them together.
     #[error(
-        "`{program}` did not finish within {} seconds. It was stopped, but what it started may \
-         still be running",
+        "`{program}` did not finish within {} seconds, and it or something it started may still \
+         be running",
         limit.as_secs()
     )]
     PartlyStopped { program: String, limit: Duration },
@@ -194,7 +195,7 @@ fn read(
     ];
     drop(sender);
     if let Some(Err(error)) = readers.into_iter().flatten().find(Result::is_err) {
-        tree.stop(&mut child);
+        tree.stop(child);
         return Err(not_run(program, &error));
     }
     let (mut stdout, mut stderr, mut status) = (None, None, None);
@@ -205,7 +206,7 @@ fn read(
             match child.try_wait() {
                 Ok(exited) => status = exited,
                 Err(error) => {
-                    tree.stop(&mut child);
+                    tree.stop(child);
                     return Err(not_run(program, &error));
                 }
             }
@@ -220,7 +221,7 @@ fn read(
         let now = Instant::now();
         if now >= deadline {
             let program = program.to_owned();
-            return Err(ProgramFailure::new(if tree.stop(&mut child) {
+            return Err(ProgramFailure::new(if tree.stop(child) {
                 ProgramHow::TimedOut { program, limit }
             } else {
                 ProgramHow::PartlyStopped { program, limit }
@@ -434,9 +435,37 @@ mod tests {
         let failure = read(program, child, &mut tree.with_no_job(), LIMIT, deadline).unwrap_err();
         assert_eq!(
             failure.how.to_string(),
-            "`cmd` did not finish within 2 seconds. It was stopped, but what it started may still \
-             be running"
+            "`cmd` did not finish within 2 seconds, and it or something it started may still be \
+             running"
         );
+    }
+
+    /// As a `sudo`, which is another user's: it goes on, holding its output open. It is not waited
+    /// for beyond the limits, it is not said to be stopped, and the half of the secret it printed
+    /// is neither given nor told.
+    #[test]
+    fn a_program_that_could_not_be_stopped_is_not_said_to_be() {
+        #[cfg(windows)]
+        let command = format!("echo fake-s3cret-part& {HANG}");
+        #[cfg(unix)]
+        let command = format!("printf fake-s3cret-part; {HANG}");
+        let (result, mut tree, took) = ProcessTree::refusing(|| shell_within(&command, LIMIT));
+        assert!(tree.alive(), "nothing ended it");
+        tree.clean_up();
+        assert!(!tree.alive(), "the test left it running");
+
+        let failure = result.unwrap_err();
+        let program = if cfg!(windows) { "cmd" } else { "sh" };
+        assert_eq!(
+            failure.how.to_string(),
+            format!(
+                "`{program}` did not finish within 2 seconds, and it or something it started may \
+                 still be running"
+            )
+        );
+        assert!(took < LIMIT + STOP_WAIT * 2, "it was waited for: {took:?}");
+        let shown = format!("{failure:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     /// On Unix what is left is stopped by the program's id, its group's. While its output is
