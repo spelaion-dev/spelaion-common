@@ -461,13 +461,13 @@ impl client::Handler for HopHandler {
         names: &russh::Names,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let mac = names.client_mac.as_ref();
         let algorithms = Algorithms {
             kex: names.kex.as_ref().to_string(),
             host_key: names.key.to_string(),
             cipher: names.client_cipher.as_ref().to_string(),
             server_cipher: names.server_cipher.as_ref().to_string(),
-            mac: (mac != "none").then(|| mac.to_string()),
+            mac: mac_used(&names.client_cipher, &names.client_mac),
+            server_mac: mac_used(&names.server_cipher, &names.server_mac),
         };
         self.log.emit(|| LogEvent::Negotiated {
             hop: self.hop,
@@ -591,7 +591,11 @@ enum Shape {
 /// machine connects to: through a proxy it would open the port to everyone behind that proxy,
 /// and around it it would bypass the proxy the person chose; a first hop that is an external
 /// command is reached by that command, not from here. Both are refused.
-async fn knock_first_hop(spec: &RouteSpec, sequence: &KnockSequence) -> Result<(), TransportError> {
+async fn knock_first_hop(
+    spec: &RouteSpec,
+    first_hop_at: Option<&Target>,
+    sequence: &KnockSequence,
+) -> Result<(), TransportError> {
     if spec.proxy.is_some() {
         return Err(TransportError::Route(RouteProblem::KnockThroughProxy));
     }
@@ -601,7 +605,8 @@ async fn knock_first_hop(spec: &RouteSpec, sequence: &KnockSequence) -> Result<(
     if first.command.is_some() {
         return Err(TransportError::Route(RouteProblem::KnockBeforeCommand));
     }
-    crate::knock::knock(&first.host, sequence).await;
+    let host = first_hop_at.map_or(&first.host, |at| &at.host);
+    crate::knock::knock(host, sequence).await;
     Ok(())
 }
 
@@ -652,12 +657,14 @@ impl Route {
         ui: Arc<dyn Interaction>,
         observe: &(dyn Fn(RouteStage) + Send + Sync),
     ) -> Result<Route, TransportError> {
-        Self::connect_logged(spec, known_hosts, ui, observe, Log::default()).await
+        Self::connect_logged(spec, None, known_hosts, ui, observe, Log::default()).await
     }
 
-    /// [`Route::connect_observed`], telling `log` what each hop does (the connection log).
+    /// [`Route::connect_observed`], telling `log` what each hop does (the connection log), and
+    /// with the first hop reached at `first_hop_at`, if given ([`crate::connect_at`]).
     pub(crate) async fn connect_logged(
         spec: &RouteSpec,
+        first_hop_at: Option<&Target>,
         known_hosts: &KnownHosts,
         ui: Arc<dyn Interaction>,
         observe: &(dyn Fn(RouteStage) + Send + Sync),
@@ -670,7 +677,7 @@ impl Route {
             return Err(TransportError::Route(RouteProblem::CommandBehindProxy));
         }
         if let Some(sequence) = &spec.knock {
-            knock_first_hop(spec, sequence).await?;
+            knock_first_hop(spec, first_hop_at, sequence).await?;
         }
         if spec.hops.is_empty() {
             observe(RouteStage::Proxy);
@@ -735,6 +742,13 @@ impl Route {
             if hop > 0 || proxy.is_none() {
                 observe(RouteStage::Hop(hop));
             }
+            // Where this hop is connected to, and nothing else: its key, the questions about it
+            // and its errors go by its own host and port (`hop_spec`).
+            let elsewhere = first_hop_at.filter(|_| hop == 0);
+            let reached = elsewhere.cloned().unwrap_or_else(|| Target {
+                host: hop_spec.host.clone(),
+                port: hop_spec.port,
+            });
             let types = hostkeys::host_key_types(known_hosts, &hop_spec.host, hop_spec.port);
             let config = hop_config(hop, &types);
             let algorithms = Arc::new(Mutex::new(None));
@@ -773,6 +787,7 @@ impl Route {
                 hop,
                 host: hop_spec.host.clone(),
                 port: hop_spec.port,
+                at: elsewhere.cloned(),
                 via: match (hop, &hop_spec.command, &proxy) {
                     (0, Some(command), _) => Via::Command {
                         program: command_words(command)
@@ -793,7 +808,8 @@ impl Route {
             let handshake = async {
                 match (sessions.last(), &hop_spec.command) {
                     (None, Some(command)) => {
-                        let (stream, mut process, stderr) = spawn_command(command, hop_spec, hop)?;
+                        let (stream, mut process, stderr) =
+                            spawn_command(command, &reached, hop_spec, hop)?;
                         match client::connect_stream(config.clone(), stream, handler).await {
                             Ok(session) => {
                                 child = Some(process);
@@ -821,8 +837,8 @@ impl Route {
                         Some(proxy) => {
                             let stream = crate::proxy::connect(
                                 proxy,
-                                &hop_spec.host,
-                                hop_spec.port,
+                                &reached.host,
+                                reached.port,
                                 timeout,
                                 &timed_ui,
                             )
@@ -834,7 +850,7 @@ impl Route {
                         }
                         None => Ok(client::connect(
                             config.clone(),
-                            (hop_spec.host.as_str(), hop_spec.port),
+                            (reached.host.as_str(), reached.port),
                             handler,
                         )
                         .await
@@ -842,8 +858,8 @@ impl Route {
                     },
                     (Some(previous), _) => match previous
                         .channel_open_direct_tcpip(
-                            hop_spec.host.clone(),
-                            hop_spec.port.into(),
+                            reached.host.clone(),
+                            reached.port.into(),
                             "127.0.0.1",
                             0,
                         )
@@ -1370,6 +1386,24 @@ const MAC_ORDER: &[mac::Name] = &[
     mac::HMAC_SHA1,
 ];
 
+/// The MAC that one direction of a hop's traffic uses, `None` where its cipher authenticates
+/// itself: russh still names one both lists share, which is not used.
+fn mac_used(cipher: &cipher::Name, mac: &mac::Name) -> Option<String> {
+    (!authenticates_itself(cipher)).then(|| mac.as_ref().to_string())
+}
+
+/// Whether `cipher` is authenticated encryption, which needs no MAC. Every other one a hop
+/// offers, with the `legacy_algorithms` switch or without it, needs one
+/// (`a_mac_is_told_only_with_a_cipher_that_needs_one` classifies each cipher russh has).
+fn authenticates_itself(cipher: &cipher::Name) -> bool {
+    [
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_128_GCM,
+    ]
+    .contains(cipher)
+}
+
 /// The key exchanges the `legacy_algorithms` switch adds for the route's server (ADR-019), after
 /// every modern one: SHA-1 Diffie-Hellman, as old equipment still speaks it.
 const LEGACY_KEX: &[kex::Name] = &[kex::DH_G14_SHA1, kex::DH_GEX_SHA1, kex::DH_G1_SHA1];
@@ -1652,8 +1686,9 @@ pub(crate) fn substitute(word: &str, host: &str, port: u16) -> Result<String, Co
 
 /// A hop's command and everything it starts: killed whole when the route closes or is
 /// dropped (ROUTE-3: they end with the session). On Unix the command leads its own process
-/// group, which is killed; on Windows it is in a job object that kills its processes when
-/// closed.
+/// group, which is killed; on Windows it is in a job object from before it runs, and closing the
+/// job kills its processes. Nothing is stopped by an id that may be another program's: the
+/// command's is its own until it is reaped, and [`Child::id`] gives none after that.
 pub(crate) struct HopProcess {
     child: Child,
     #[cfg(windows)]
@@ -1694,8 +1729,50 @@ impl Drop for HopProcess {
     }
 }
 
+/// Starts the command. On Windows it does not run yet: [`tie`] lets it.
+fn start(program: &str, args: &[String]) -> std::io::Result<Child> {
+    let mut process = tokio::process::Command::new(program);
+    process.args(args);
+    // Its own process group, so what it starts can be killed with it.
+    #[cfg(unix)]
+    process.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        process.creation_flags(CREATE_SUSPENDED);
+    }
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// Puts the command in a job object of its own, which ends every process in it when closed, and
+/// lets it run. One that ran before could start a process the job does not have.
+#[cfg(windows)]
+fn tie(child: &Child) -> std::io::Result<win32job::Job> {
+    use process_wrap::tokio::ChildWrapper;
+    use std::io::Error;
+    use std::os::windows::io::AsRawHandle;
+    let job = win32job::Job::create_with_limit_info(
+        win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
+    )
+    .map_err(Error::other)?;
+    let program = child
+        .process_handle()
+        .ok_or_else(|| Error::other("the command has already exited"))?;
+    // A handle is an address-sized value; the job only passes it to Windows.
+    job.assign_process(program.as_raw_handle() as isize)
+        .map_err(Error::other)?;
+    process_wrap::tokio::resume_process(program)?;
+    Ok(job)
+}
+
 fn spawn_command(
     command: &str,
+    reached: &Target,
     spec: &HopSpec,
     hop: usize,
 ) -> Result<(CommandStream, HopProcess, CommandStderr), TransportError> {
@@ -1708,49 +1785,26 @@ fn spawn_command(
         .and_then(|words| {
             words
                 .iter()
-                .map(|word| substitute(word, &spec.host, spec.port))
+                .map(|word| substitute(word, &reached.host, reached.port))
                 .collect::<Result<Vec<_>, _>>()
         })
         .map_err(refused)?;
     let (program, args) = words.split_first().expect("command_words is never empty");
-    let mut process = tokio::process::Command::new(program);
-    process.args(args);
-    // Its own process group, so what it starts can be killed with it.
-    #[cfg(unix)]
-    process.process_group(0);
-    let mut child = process
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            refused(CommandProblem::NotLaunched {
+    let mut child = start(program, args).map_err(|e| {
+        refused(CommandProblem::NotLaunched {
+            program: program.clone(),
+            detail: e.to_string(),
+        })
+    })?;
+    #[cfg(windows)]
+    let job = match tie(&child) {
+        Ok(job) => Some(job),
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(refused(CommandProblem::NotTied {
                 program: program.clone(),
                 detail: e.to_string(),
-            })
-        })?;
-    #[cfg(windows)]
-    let job = {
-        let tied = (|| {
-            let job = win32job::Job::create_with_limit_info(
-                win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
-            )?;
-            let handle = child.raw_handle().ok_or(win32job::JobError::AssignFailed(
-                std::io::Error::other("the command has already exited"),
-            ))?;
-            job.assign_process(handle as isize)?;
-            Ok::<_, win32job::JobError>(job)
-        })();
-        match tied {
-            Ok(job) => Some(job),
-            Err(e) => {
-                let _ = child.start_kill();
-                return Err(refused(CommandProblem::NotTied {
-                    program: program.clone(),
-                    detail: e.to_string(),
-                }));
-            }
+            }));
         }
     };
     let stdout = child.stdout.take().expect("piped stdout");
@@ -1799,6 +1853,37 @@ mod tests {
         assert!(!accepts_server_channel(true, false), "not asked");
         assert!(!accepts_server_channel(false, true), "a jump server");
         assert!(!accepts_server_channel(false, false));
+    }
+
+    /// ROUTE-3 on Windows: however late the command is put in its job, what it starts is in it too,
+    /// and ends with the route. What it starts writes `late` if it is let live.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn what_a_hop_command_starts_at_once_does_not_escape_its_job() {
+        async fn appears(file: &std::path::Path, limit: Duration) -> bool {
+            let look = async {
+                while !file.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(limit, look).await.is_ok()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.cmd");
+        std::fs::write(
+            &other,
+            "@echo started>\"%~dp0started\"\r\n@ping -n 4 127.0.0.1 >nul\r\n@echo late>\"%~dp0late\"\r\n",
+        )
+        .unwrap();
+        let args = ["/d", "/c", "cmd", "/d", "/c", other.to_str().unwrap()].map(String::from);
+        let child = start("cmd", &args).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let job = Some(tie(&child).unwrap());
+        let started = appears(&dir.path().join("started"), Duration::from_secs(20)).await;
+        assert!(started, "it runs");
+        drop(HopProcess { child, job });
+        let late = appears(&dir.path().join("late"), Duration::from_secs(6)).await;
+        assert!(!late, "one escaped");
     }
 
     #[test]
@@ -2244,6 +2329,7 @@ mod tests {
                     cipher: "chacha20-poly1305@openssh.com".into(),
                     server_cipher: "chacha20-poly1305@openssh.com".into(),
                     mac: None,
+                    server_mac: None,
                 },
             }
             .to_string()
@@ -2462,6 +2548,7 @@ mod tests {
             cipher: "aes128-cbc".into(),
             server_cipher: "aes128-cbc".into(),
             mac: Some("hmac-sha1".into()),
+            server_mac: Some("hmac-sha1".into()),
         };
         assert_eq!(
             algorithms.legacy(),
@@ -2473,6 +2560,7 @@ mod tests {
             cipher: "chacha20-poly1305@openssh.com".into(),
             server_cipher: "chacha20-poly1305@openssh.com".into(),
             mac: None,
+            server_mac: None,
         };
         assert!(modern.legacy().is_empty());
         // Each direction's cipher is agreed on its own: a legacy one in either is named.
@@ -2486,6 +2574,86 @@ mod tests {
             ..modern
         };
         assert_eq!(to_the_server.legacy(), ["aes256-cbc"]);
+    }
+
+    /// Each cipher russh has, by its whole name: one it gains is in neither list, and fails
+    /// here until it is put in one.
+    #[test]
+    fn a_mac_is_told_only_with_a_cipher_that_needs_one() {
+        let authenticated = [
+            "chacha20-poly1305@openssh.com",
+            "aes256-gcm@openssh.com",
+            "aes128-gcm@openssh.com",
+        ];
+        let with_a_mac = [
+            "aes256-ctr",
+            "aes192-ctr",
+            "aes128-ctr",
+            "aes256-cbc",
+            "aes192-cbc",
+            "aes128-cbc",
+            "3des-cbc",
+        ];
+        // No encryption at all: russh knows them, and a hop never offers them.
+        let never_offered = ["clear", "none"];
+        let offered = preferred(&HostKeyTypes::default(), true).cipher;
+        for cipher in cipher::ALL_CIPHERS {
+            let name = cipher.as_ref();
+            if never_offered.contains(&name) {
+                assert!(!offered.contains(cipher), "{name}");
+                continue;
+            }
+            assert_ne!(
+                authenticated.contains(&name),
+                with_a_mac.contains(&name),
+                "{name} must be classified"
+            );
+            let told = with_a_mac.contains(&name).then_some("hmac-sha2-256");
+            assert_eq!(
+                mac_used(cipher, &mac::HMAC_SHA256).as_deref(),
+                told,
+                "{name}"
+            );
+        }
+    }
+
+    /// The connection log says the MAC once when both directions agreed the same, each one's
+    /// when they did not, and nothing of a direction that uses none.
+    #[test]
+    fn the_connection_log_tells_the_mac_of_each_direction() {
+        let said = |mac: Option<&str>, server_mac: Option<&str>| {
+            let line = crate::log::LogEvent::Negotiated {
+                hop: 0,
+                server: "SSH-2.0-OpenSSH_10.0".into(),
+                algorithms: Algorithms {
+                    kex: "curve25519-sha256".into(),
+                    host_key: "ssh-ed25519".into(),
+                    cipher: "aes256-ctr".into(),
+                    server_cipher: "aes256-ctr".into(),
+                    mac: mac.map(Into::into),
+                    server_mac: server_mac.map(Into::into),
+                },
+            }
+            .to_string();
+            let (_, after) = line.split_once("cipher aes256-ctr").expect("the cipher");
+            let (macs, _) = after.split_once(" (key exchange").expect("the exchange");
+            macs.to_string()
+        };
+        let (sha256, sha512) = (Some("hmac-sha2-256"), Some("hmac-sha2-512"));
+        assert_eq!(said(None, None), "");
+        assert_eq!(said(sha256, sha256), ", MAC hmac-sha2-256");
+        assert_eq!(
+            said(sha256, sha512),
+            ", MAC hmac-sha2-256 (from the server hmac-sha2-512)"
+        );
+        assert_eq!(
+            said(None, sha512),
+            ", MAC hmac-sha2-512 (only from the server)"
+        );
+        assert_eq!(
+            said(sha256, None),
+            ", MAC hmac-sha2-256 (only to the server)"
+        );
     }
 
     #[test]

@@ -657,6 +657,11 @@ async fn a_server_that_offers_only_sha1_macs_is_reached() {
     .await
     .expect("a hop whose server has only hmac-sha1 and hmac-md5");
     assert_eq!(*route.state().borrow(), ConnectionState::Up);
+    // Its ciphers are AES-CTR alone, which need the MAC.
+    let used = route.algorithms().expect("a key exchange was made");
+    assert_eq!(used.cipher, "aes256-ctr", "{used:?}");
+    assert_eq!(used.mac.as_deref(), Some("hmac-sha1"), "{used:?}");
+    assert_eq!(used.server_mac, used.mac, "in each direction: {used:?}");
     reaches_the_target(&route).await;
     route.close().await;
 }

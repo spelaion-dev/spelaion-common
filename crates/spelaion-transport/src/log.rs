@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{Algorithms, ProxyKind};
+use crate::{Algorithms, ProxyKind, Target};
 
 /// One thing that happened while a route opened, or on its connection afterwards. Hops are
 /// counted from 0 in fields and from 1 in the text ([`fmt::Display`]), as in errors.
@@ -22,6 +22,8 @@ pub enum LogEvent {
         hop: usize,
         host: String,
         port: u16,
+        /// The address it is reached at, when it is not its own ([`crate::connect_at`]).
+        at: Option<Target>,
         via: Via,
     },
     /// The server's identification line and what the key exchange agreed (again on a rekey).
@@ -123,9 +125,13 @@ impl fmt::Display for LogEvent {
                 hop,
                 host,
                 port,
+                at,
                 via,
             } => {
                 write!(f, "hop {}: reaching {host} port {port} ", hop + 1)?;
+                if let Some(at) = at {
+                    write!(f, "at {}:{} ", at.host, at.port)?;
+                }
                 match via {
                     Via::Tcp => write!(f, "over TCP"),
                     Via::Proxy { kind, host, port } => {
@@ -156,8 +162,19 @@ impl fmt::Display for LogEvent {
                 if algorithms.server_cipher != algorithms.cipher {
                     write!(f, " (from the server {})", algorithms.server_cipher)?;
                 }
-                if let Some(mac) = &algorithms.mac {
-                    write!(f, ", MAC {mac}")?;
+                // Nothing of a direction that uses none: its cipher authenticates itself.
+                match (&algorithms.mac, &algorithms.server_mac) {
+                    (None, None) => {}
+                    (Some(mac), Some(server_mac)) if mac == server_mac => {
+                        write!(f, ", MAC {mac}")?;
+                    }
+                    (Some(mac), Some(server_mac)) => {
+                        write!(f, ", MAC {mac} (from the server {server_mac})")?;
+                    }
+                    (Some(mac), None) => write!(f, ", MAC {mac} (only to the server)")?,
+                    (None, Some(server_mac)) => {
+                        write!(f, ", MAC {server_mac} (only from the server)")?;
+                    }
                 }
                 if algorithms.post_quantum_key_exchange() {
                     write!(f, " (post-quantum key exchange)")?;

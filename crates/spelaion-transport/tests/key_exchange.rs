@@ -1,4 +1,5 @@
-//! Which key exchange a connection agrees, and whether it says it is post-quantum (AUTH-10).
+//! Which key exchange a connection agrees, and whether it says it is post-quantum (AUTH-10);
+//! and the MAC of each direction, or none where its cipher authenticates itself.
 //!
 //! Against testing/docker (its README): the target as it is (OpenSSH 10, whose first choice is
 //! `mlkem768x25519-sha256`), the same server offering only `sntrup761x25519-sha512` (as
@@ -110,7 +111,8 @@ fn assert_post_quantum(algorithms: &Algorithms, line: &str, kex: &str) {
     );
 }
 
-/// The target as it is offers OpenSSH 10's default: the first in this app's order.
+/// The target as it is offers OpenSSH 10's default: the first in this app's order. Its cipher
+/// authenticates itself, so no MAC is told.
 #[tokio::test]
 async fn a_current_openssh_agrees_ml_kem_with_x25519() {
     let Some((route, known_hosts)) = docker_route(env::SSH_TARGET) else {
@@ -119,6 +121,13 @@ async fn a_current_openssh_agrees_ml_kem_with_x25519() {
     let dir = Dir::new("mlkem");
     let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
     assert_post_quantum(&algorithms, &line, "mlkem768x25519-sha256");
+    assert_eq!(
+        algorithms.cipher, "chacha20-poly1305@openssh.com",
+        "{algorithms:?}"
+    );
+    assert_eq!(algorithms.mac, None, "{algorithms:?}");
+    assert_eq!(algorithms.server_mac, None, "{algorithms:?}");
+    assert!(!line.contains("MAC"), "{line}");
 }
 
 /// A server whose only post-quantum exchange is sntrup761 (OpenSSH 9.0 to 9.8) gets it, not a
@@ -162,18 +171,15 @@ impl russh::server::Handler for Open {
     }
 }
 
-/// A russh server on this machine that offers only the key exchange `kex`, and the
-/// `known_hosts` line that pins its host key, written in `dir`.
-async fn server_offering(kex: russh::kex::Name, dir: &Dir) -> (u16, PathBuf) {
+/// A russh server on this machine that offers `preferred`, the route to it, and the
+/// `known_hosts` file that pins its host key, written in `dir`.
+async fn server_offering(preferred: russh::Preferred, dir: &Dir) -> (RouteSpec, PathBuf) {
     let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = Arc::new(russh::server::Config {
         keys: vec![host_key.clone()],
-        preferred: russh::Preferred {
-            kex: vec![kex].into(),
-            ..russh::Preferred::DEFAULT
-        },
+        preferred,
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
@@ -192,7 +198,20 @@ async fn server_offering(kex: russh::kex::Name, dir: &Dir) -> (u16, PathBuf) {
     let public: Vec<&str> = public.split_whitespace().take(2).collect();
     let file = dir.0.join(format!("known_hosts_{port}"));
     std::fs::write(&file, format!("[127.0.0.1]:{port} {}\n", public.join(" "))).unwrap();
-    (port, file)
+    let route = RouteSpec {
+        hops: vec![HopSpec {
+            host: "127.0.0.1".into(),
+            port,
+            user: "someone".into(),
+            auth: vec![AuthMethod::Password],
+            identity_file: None,
+            password: Some(Secret::new("anything")),
+            command: None,
+            certificate: None,
+        }],
+        ..Default::default()
+    };
+    (route, file)
 }
 
 /// Each post-quantum exchange this app offers that testing/docker's OpenSSH does not offer on
@@ -205,21 +224,72 @@ async fn every_post_quantum_exchange_openssh_lacks_is_agreed_on_its_own() {
         russh::kex::MLKEM768NISTP256_SHA256,
         russh::kex::MLKEM1024NISTP384_SHA384,
     ] {
-        let (port, known_hosts) = server_offering(kex, &dir).await;
-        let route = RouteSpec {
-            hops: vec![HopSpec {
-                host: "127.0.0.1".into(),
-                port,
-                user: "someone".into(),
-                auth: vec![AuthMethod::Password],
-                identity_file: None,
-                password: Some(Secret::new("anything")),
-                command: None,
-                certificate: None,
-            }],
-            ..Default::default()
+        let preferred = russh::Preferred {
+            kex: vec![kex].into(),
+            ..russh::Preferred::DEFAULT
         };
+        let (route, known_hosts) = server_offering(preferred, &dir).await;
         let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
         assert_post_quantum(&algorithms, &line, kex.as_ref());
+    }
+}
+
+/// A server that offers only `cipher` and `mac`, connected to: what was agreed and the log's
+/// line for it.
+async fn agreed_with(
+    dir: &Dir,
+    cipher: russh::cipher::Name,
+    mac: russh::mac::Name,
+) -> (Algorithms, String) {
+    let preferred = russh::Preferred {
+        cipher: vec![cipher].into(),
+        mac: vec![mac].into(),
+        ..russh::Preferred::DEFAULT
+    };
+    let (route, known_hosts) = server_offering(preferred, dir).await;
+    let (algorithms, line) = agreed(&route, &dir.known(&known_hosts)).await;
+    assert_eq!(algorithms.cipher, cipher.as_ref(), "{algorithms:?}");
+    assert_eq!(algorithms.server_cipher, cipher.as_ref(), "{algorithms:?}");
+    (algorithms, line)
+}
+
+/// The MAC of each direction is told where the cipher needs one. No server here, nor
+/// OpenSSH's, takes a list for each direction, so two that differ are only tried in the log's
+/// text (`route.rs`).
+#[tokio::test]
+async fn the_mac_of_each_direction_is_told() {
+    let dir = Dir::new("mac");
+    for cipher in [
+        russh::cipher::AES_128_CTR,
+        russh::cipher::AES_192_CTR,
+        russh::cipher::AES_256_CTR,
+    ] {
+        let (algorithms, line) = agreed_with(&dir, cipher, russh::mac::HMAC_SHA512).await;
+        let hmac = Some("hmac-sha2-512");
+        assert_eq!(algorithms.mac.as_deref(), hmac, "{algorithms:?}");
+        assert_eq!(algorithms.server_mac.as_deref(), hmac, "{algorithms:?}");
+        let said = format!("cipher {}, MAC hmac-sha2-512 (", cipher.as_ref());
+        assert!(line.contains(&said), "{line}");
+    }
+}
+
+/// A cipher that authenticates itself uses no MAC, so none is told, although russh names the
+/// one both lists share. That it uses none is seen too: with no MAC in common the connection
+/// is made all the same, which a cipher that needs one refuses.
+#[tokio::test]
+async fn no_mac_is_told_with_a_cipher_that_authenticates_itself() {
+    let dir = Dir::new("aead");
+    for cipher in [
+        russh::cipher::CHACHA20_POLY1305,
+        russh::cipher::AES_256_GCM,
+        russh::cipher::AES_128_GCM,
+    ] {
+        for mac in [russh::mac::HMAC_SHA256_ETM, russh::mac::NONE] {
+            let (algorithms, line) = agreed_with(&dir, cipher, mac).await;
+            assert_eq!(algorithms.mac, None, "{algorithms:?}");
+            assert_eq!(algorithms.server_mac, None, "{algorithms:?}");
+            let said = format!("cipher {} (", cipher.as_ref());
+            assert!(line.contains(&said) && !line.contains("MAC"), "{line}");
+        }
     }
 }

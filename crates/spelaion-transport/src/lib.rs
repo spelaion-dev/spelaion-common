@@ -63,7 +63,8 @@ pub use agents::{
     default_key_files, key_file,
 };
 pub use connection::{
-    ChannelEvent, Connection, RemoteForward, Sent, SessionChannel, connect, connect_logged,
+    ChannelEvent, Connection, RemoteForward, Sent, SessionChannel, Signal, connect, connect_at,
+    connect_logged,
 };
 pub use gained_host_key::{HostKeyPlace, ProvenHostKey};
 pub use hostkeys::{KnownHosts, TeamFile};
@@ -124,8 +125,12 @@ pub struct Algorithms {
     /// The cipher of what the server sends: each direction is agreed on its own, and a server
     /// that lists other ciphers for it can end on another one. Usually the same as `cipher`.
     pub server_cipher: String,
-    /// `None` with a cipher that authenticates itself (AES-GCM, ChaCha20-Poly1305).
+    /// The MAC of what this app sends, `None` when `cipher` authenticates itself (AES-GCM,
+    /// ChaCha20-Poly1305): no MAC is used then, whatever names the two lists shared.
     pub mac: Option<String>,
+    /// The MAC of what the server sends, `None` when `server_cipher` authenticates itself: each
+    /// direction is agreed on its own, and one may use a MAC where the other uses none.
+    pub server_mac: Option<String>,
 }
 
 impl Algorithms {
