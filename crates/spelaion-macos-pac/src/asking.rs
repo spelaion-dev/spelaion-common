@@ -141,6 +141,11 @@ fn take(number: usize, question: Question) -> Option<Open> {
         until,
         answer,
     } = question;
+    if until <= Instant::now() {
+        // It passed its limit in the queue.
+        let _ = answer.send(Err(PacError::TookTooLong));
+        return None;
+    }
     match cfnetwork::ask(number, &file, &server) {
         Ok(_asked) => Some(Open {
             number,
@@ -184,6 +189,19 @@ mod tests {
         thread::sleep(until.saturating_duration_since(Instant::now()));
         turn(&mut open);
         assert!(open.is_empty());
+        assert_eq!(said.try_recv(), Ok(Err(PacError::TookTooLong)));
+    }
+
+    #[test]
+    fn a_question_that_comes_past_its_limit_is_not_asked() {
+        let (answer, said) = sync_channel(1);
+        let question = Question {
+            file: "http://127.0.0.1:1/proxy.pac".into(),
+            server: Server::new(Scheme::Https, "api.test", 443).unwrap(),
+            until: Instant::now(),
+            answer,
+        };
+        assert!(take(1, question).is_none());
         assert_eq!(said.try_recv(), Ok(Err(PacError::TookTooLong)));
     }
 }
