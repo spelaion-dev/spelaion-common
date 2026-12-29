@@ -12,7 +12,9 @@ publish.workspace = true
 # asked for, so that a crate that only reads the files cannot read a secret nor run a program.
 secrets = [
     "dep:keyring-core",
+    "dep:process-wrap",
     "dep:win32job",
+    "dep:winsafe",
     "dep:windows-native-keyring-store",
     "dep:rustix",
     "dep:apple-native-keyring-store",
@@ -37,6 +39,10 @@ zeroize = "1"
 [target.'cfg(windows)'.dependencies]
 # A secret's command and everything it starts, stopped together (a job object).
 win32job = { version = "2", optional = true }
+# Only to let a program run once it is in its job, which `std` cannot do without `unsafe`.
+process-wrap = { version = "11.1", default-features = false, features = ["creation-flags", "std"], optional = true }
+# Only to wait until a process of a job has ended, which the job does not say.
+winsafe = { version = "0.0.29", features = ["kernel"], optional = true }
 windows-native-keyring-store = { version = "1", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]

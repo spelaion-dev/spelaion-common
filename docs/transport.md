@@ -250,6 +250,8 @@ what was changed.
 - A hop's command never runs through a shell (SSH-30): `command_words` splits it,
   `substitute` puts `%h`/`%p` into each argument on its own, a host beginning with `-` is
   refused, and `HopProcess` kills it with everything it started (process group / job object).
+  On Windows it starts suspended and runs once it is in its job, or a process it started at once
+  would outlive the route. Nothing is stopped by an id that may be another program's.
 - The connection log (`src/log.rs`, `connect_logged`) is told from the transport's own
   decisions, never packets: no type of it has a field that could hold a secret, and a key is
   its path and public fingerprint. A new event is a new variant there, and a test that tries
