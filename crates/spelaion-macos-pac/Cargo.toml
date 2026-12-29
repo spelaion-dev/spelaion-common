@@ -1,0 +1,38 @@
+[package]
+name = "spelaion-macos-pac"
+description = "What the automatic proxy file (PAC) of macOS says for one server, asked of the system"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Core Foundation's types, counted and checked by safe code. CFNetwork's one function is declared
+# here (src/cfnetwork.rs) and not taken from `objc2-cf-network`, which declares its callback as if
+# the list were never NULL: it is, whenever the file fails.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFDate",
+    "CFDictionary",
+    "CFError",
+    "CFNumber",
+    "CFRunLoop",
+    "CFStream",
+    "CFString",
+    "CFURL",
+] }
+
+# Not the workspace's, which forbids `unsafe`: this is the one crate that needs it. It is denied
+# here too, and allowed in one file (src/lib.rs says which), each use with its reason.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

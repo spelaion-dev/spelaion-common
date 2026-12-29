@@ -10,6 +10,7 @@ The code that the three Spelaion products share:
 | `spelaion-transport` | A route through a proxy and SSH hops: authentication, host keys, the authenticated connection and the byte stream | Here |
 | `spelaion-secret` | `Secret`, the type of a password in both: never printed nor serialized, wiped when dropped. Each gives it as its own, so a product names neither this crate nor its version | Here |
 | `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here: [`docs/files.md`](docs/files.md) |
+| `spelaion-macos-pac` | What the automatic proxy file (PAC) of macOS says for one server, asked of the system. It has code only on macOS, and is the only crate with `unsafe` | Here |
 
 What goes in each crate, what stays in the products and why:
 [ADR-001 of SpelaionAPI](https://github.com/spelaion-dev/spelaionapi/blob/dev/docs/adr/0001-shared-code.md).

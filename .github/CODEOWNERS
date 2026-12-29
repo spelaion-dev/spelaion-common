@@ -15,6 +15,10 @@
 # matter the same, so no file of it is left out.
 /crates/spelaion-transport/src/             @petilolz @frglez
 
+# The only `unsafe` of the repository, and what macOS is told of a request to say its proxies. It
+# must never say "directly" for a file that fails. Its Cargo.toml is where `unsafe` is allowed.
+/crates/spelaion-macos-pac/                 @petilolz @frglez
+
 # SSH host keys: known_hosts, their verification and acceptance.
 /crates/**/*known_hosts*    @petilolz @frglez
 /crates/**/*host_key*       @petilolz @frglez
