@@ -155,30 +155,49 @@ impl ProcessTree {
         }
     }
 
+    /// Whether the program has ended, which does not reap it. An error once it was reaped.
+    #[cfg(unix)]
+    fn ended(&self) -> io::Result<bool> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let program = self.group.ok_or(io::ErrorKind::NotFound)?;
+        let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        Ok(waitid(WaitId::Pid(program), look)?.is_some())
+    }
+
     /// Stops the program, which is reaped, and everything it started, and waits until all are
-    /// gone (at most [`STOP_WAIT`]). Never touches the program's outputs. On Unix the program must
-    /// not have been reaped before: until it is, its id, its group's, is given to nobody else.
-    pub(crate) fn stop(&mut self, child: &mut Child) {
+    /// gone (at most [`STOP_WAIT`]). Never touches the program's outputs. Says whether all are gone:
+    /// never when Windows refused the jobs, since what it started is not looked for then.
+    ///
+    /// On Unix the program must not have been reaped before, or what it left is not stopped.
+    pub(crate) fn stop(&mut self, child: &mut Child) -> bool {
         self.kill();
         let _ = child.kill();
         let deadline = Instant::now() + STOP_WAIT;
+        #[cfg(unix)]
+        while matches!(self.ended(), Ok(false)) && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        // What it started while it was being killed. Before it is reaped, while its id is its own.
+        self.kill();
         while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(POLL);
         }
-        // What it started while it was being killed.
-        self.kill();
         while self.alive() && Instant::now() < deadline {
             std::thread::sleep(POLL);
         }
+        #[cfg(windows)]
+        if self.jobs.is_none() {
+            return false;
+        }
+        !self.alive()
     }
 
     fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(group) = self.group
-            && self.alive()
+            && self.ended().is_ok()
         {
-            // A group with a process in it, also one not reaped, keeps its id: it cannot be
-            // someone else's.
+            // The program is not reaped, so its id, its group's, cannot be someone else's.
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         #[cfg(windows)]
@@ -194,6 +213,14 @@ impl ProcessTree {
             // Closed, it ends every process in it, also one whose parent is gone.
             drop(job);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+impl ProcessTree {
+    /// As if Windows had refused its jobs. The program is still in them, and they end nothing.
+    pub(crate) fn with_no_job(self) -> ProcessTree {
+        ProcessTree { jobs: None }
     }
 }
 
@@ -278,6 +305,20 @@ mod tests {
         assert!(appears(&dir.path().join("late"), ENOUGH), "it was stopped");
     }
 
+    /// Once the program is reaped its id, its group's, may be another program's: whoever has it is
+    /// let live. Here it is what the program left, which says so by writing `late`.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_stopped_by_the_id_of_a_program_already_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut tree) =
+            ProcessTree::spawn(&mut starts_another(dir.path(), true)).unwrap();
+        assert!(appears(&dir.path().join("started"), ENOUGH));
+        child.wait().unwrap();
+        tree.kill();
+        assert!(appears(&dir.path().join("late"), ENOUGH), "it was stopped");
+    }
+
     /// `taskkill` ends a process with the code 1, and a job that is closed, with 0. By their ids,
     /// `taskkill` ended other programs that had been given them since (SDB-807).
     #[cfg(windows)]
@@ -300,9 +341,8 @@ mod tests {
     #[test]
     fn with_no_job_nothing_is_stopped_by_an_id() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut child, mut tree) =
-            ProcessTree::spawn(&mut starts_another(dir.path(), false)).unwrap();
-        tree.jobs = None;
+        let (mut child, tree) = ProcessTree::spawn(&mut starts_another(dir.path(), false)).unwrap();
+        let mut tree = tree.with_no_job();
         assert!(appears(&dir.path().join("started"), ENOUGH));
         let started = Instant::now();
         tree.stop(&mut child);

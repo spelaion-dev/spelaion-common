@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,14 @@ pub enum ProgramHow {
     Exited { program: String, status: String },
     #[error("`{program}` did not finish within {} seconds and was stopped", limit.as_secs())]
     TimedOut { program: String, limit: Duration },
+    /// As [`ProgramHow::TimedOut`], but what it started could not be stopped with it: Windows
+    /// refused to hold them together, or they did not end in time.
+    #[error(
+        "`{program}` did not finish within {} seconds. It was stopped, but what it started may \
+         still be running",
+        limit.as_secs()
+    )]
+    PartlyStopped { program: String, limit: Duration },
     #[error("`{program}` printed something that is not text")]
     NotText { program: String },
     #[error("it printed nothing")]
@@ -146,21 +154,28 @@ fn capture(
     mut command: Command,
     limit: Duration,
 ) -> (Result<Secret, ProgramFailure>, Option<ProcessTree>) {
-    let not_run = |error: std::io::Error| {
-        ProgramFailure::new(ProgramHow::NotRun {
-            program: program.to_owned(),
-            detail: error.to_string(),
-        })
-    };
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let deadline = Instant::now() + limit;
-    let (mut child, mut tree) = match ProcessTree::spawn(&mut command) {
-        Ok(started) => started,
-        Err(error) => return (Err(not_run(error)), None),
-    };
+    match ProcessTree::spawn(&mut command) {
+        Ok((child, mut tree)) => {
+            let result = read(program, child, &mut tree, limit, deadline);
+            (result, Some(tree))
+        }
+        Err(error) => (Err(not_run(program, &error)), None),
+    }
+}
+
+/// What a started program gives, or its end once `deadline` passes.
+fn read(
+    program: &str,
+    mut child: Child,
+    tree: &mut ProcessTree,
+    limit: Duration,
+    deadline: Instant,
+) -> Result<Secret, ProgramFailure> {
     // Both outputs are read on threads of their own, so the wait has a bound: a process the
     // program started may hold a pipe open after the program ended (on Windows a grandchild
     // inherits it), and reading to its end would wait as long as that process lives. A thread
@@ -180,7 +195,7 @@ fn capture(
     drop(sender);
     if let Some(Err(error)) = readers.into_iter().flatten().find(Result::is_err) {
         tree.stop(&mut child);
-        return (Err(not_run(error)), Some(tree));
+        return Err(not_run(program, &error));
     }
     let (mut stdout, mut stderr, mut status) = (None, None, None);
     loop {
@@ -191,25 +206,25 @@ fn capture(
                 Ok(exited) => status = exited,
                 Err(error) => {
                     tree.stop(&mut child);
-                    return (Err(not_run(error)), Some(tree));
+                    return Err(not_run(program, &error));
                 }
             }
         }
         // Done once it ended and both outputs were read to their end.
         match (status, stdout, stderr) {
             (Some(status), Some(out), Some(err)) => {
-                return (finish(program, status, out, err), Some(tree));
+                return finish(program, status, out, err);
             }
             (s, out, err) => (status, stdout, stderr) = (s, out, err),
         }
         let now = Instant::now();
         if now >= deadline {
-            tree.stop(&mut child);
-            let how = ProgramHow::TimedOut {
-                program: program.to_owned(),
-                limit,
-            };
-            return (Err(ProgramFailure::new(how)), Some(tree));
+            let program = program.to_owned();
+            return Err(ProgramFailure::new(if tree.stop(&mut child) {
+                ProgramHow::TimedOut { program, limit }
+            } else {
+                ProgramHow::PartlyStopped { program, limit }
+            }));
         }
         match outputs.recv_timeout(POLL.min(deadline - now)) {
             Ok((Stream::Out, read)) => stdout = Some(read),
@@ -223,6 +238,13 @@ fn capture(
     }
 }
 
+fn not_run(program: &str, error: &std::io::Error) -> ProgramFailure {
+    ProgramFailure::new(ProgramHow::NotRun {
+        program: program.to_owned(),
+        detail: error.to_string(),
+    })
+}
+
 /// What a program that ended gave.
 fn finish(
     program: &str,
@@ -230,14 +252,8 @@ fn finish(
     stdout: std::io::Result<Output>,
     stderr: std::io::Result<Output>,
 ) -> Result<Secret, ProgramFailure> {
-    let not_run = |error: std::io::Error| {
-        ProgramFailure::new(ProgramHow::NotRun {
-            program: program.to_owned(),
-            detail: error.to_string(),
-        })
-    };
-    let stdout = stdout.map_err(not_run)?;
-    let stderr = stderr.map_err(not_run)?;
+    let stdout = stdout.map_err(|error| not_run(program, &error))?;
+    let stderr = stderr.map_err(|error| not_run(program, &error))?;
     if !status.success() {
         let error_output: String = String::from_utf8_lossy(&stderr)
             .trim()
@@ -401,6 +417,26 @@ mod tests {
         let command = "sleep 60 & echo fake-s3cret";
         let (result, tree, took) = shell_within(command, LIMIT);
         assert_stopped(&result, &tree, took);
+    }
+
+    /// Windows refused the job: the shell is stopped, the tool it ran is not, and the error does
+    /// not say that it was.
+    #[cfg(windows)]
+    #[test]
+    fn with_no_job_the_error_says_that_what_it_started_may_be_left() {
+        let (program, mut command) = shell("ping -n 5 127.0.0.1 >nul");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (child, tree) = ProcessTree::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let failure = read(program, child, &mut tree.with_no_job(), LIMIT, deadline).unwrap_err();
+        assert_eq!(
+            failure.how.to_string(),
+            "`cmd` did not finish within 2 seconds. It was stopped, but what it started may still \
+             be running"
+        );
     }
 
     /// On Unix what is left is stopped by the program's id, its group's. While its output is
