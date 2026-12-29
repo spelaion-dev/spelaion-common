@@ -161,7 +161,9 @@ impl ProcessTree {
         use rustix::process::{WaitId, WaitIdOptions, waitid};
         let program = self.group.ok_or(io::ErrorKind::NotFound)?;
         let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        Ok(waitid(WaitId::Pid(program), look)?.is_some())
+        // macOS also answers with a program that is only suspended, which was not asked for.
+        Ok(waitid(WaitId::Pid(program), look)?
+            .is_some_and(|found| found.exited() || found.killed() || found.dumped()))
     }
 
     /// Stops the program, which is reaped, and everything it started, and waits until all are
@@ -317,6 +319,71 @@ mod tests {
         child.wait().unwrap();
         tree.kill();
         assert!(appears(&dir.path().join("late"), ENOUGH), "it was stopped");
+    }
+
+    /// The state `ps` gives a process, which does not go through `waitid`: `T` is suspended, `Z`
+    /// ended and not reaped.
+    #[cfg(unix)]
+    fn state(child: &Child) -> String {
+        let id = child.id().to_string();
+        let ps = Command::new("ps")
+            .args(["-o", "state=", "-p", &id])
+            .output()
+            .unwrap();
+        String::from_utf8(ps.stdout).unwrap().trim().to_owned()
+    }
+
+    /// What `ended` says of a program in the state `expected`, looked at several times.
+    #[cfg(unix)]
+    fn looks(tree: &ProcessTree, child: &Child, expected: &[char]) -> Vec<Option<bool>> {
+        let deadline = Instant::now() + ENOUGH;
+        while !state(child).starts_with(expected) && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        let mut said = Vec::new();
+        for _ in 0..20 {
+            said.push(tree.ended().ok());
+            std::thread::sleep(POLL);
+        }
+        let state = state(child);
+        assert!(state.starts_with(expected), "{state}, not {expected:?}");
+        said
+    }
+
+    /// macOS's `waitid` answers with a suspended program too, which Linux's does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_suspended_program_does_not_count_as_ended() {
+        use rustix::process::{Signal, kill_process};
+        let mut command = Command::new("sleep");
+        command.arg("120").stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child, mut tree) = ProcessTree::spawn(&mut command).unwrap();
+        let program = tree.group.unwrap();
+        let not_ended = vec![Some(false); 20];
+
+        assert_eq!(looks(&tree, &child, &['S', 'I', 'R']), not_ended, "running");
+        kill_process(program, Signal::STOP).unwrap();
+        assert_eq!(looks(&tree, &child, &['T']), not_ended, "suspended");
+        kill_process(program, Signal::CONT).unwrap();
+        assert_eq!(looks(&tree, &child, &['S', 'I', 'R']), not_ended, "resumed");
+
+        kill_process(program, Signal::STOP).unwrap();
+        assert_eq!(looks(&tree, &child, &['T']), not_ended, "suspended again");
+        let start = Instant::now();
+        assert!(tree.stop(&mut child), "something was left");
+        assert!(start.elapsed() < STOP_WAIT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn looking_at_a_program_that_ended_does_not_reap_it() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]).stdin(Stdio::null());
+        let (mut child, tree) = ProcessTree::spawn(&mut command).unwrap();
+        assert_eq!(looks(&tree, &child, &['Z']), vec![Some(true); 20]);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(tree.ended().is_err(), "it was reaped");
     }
 
     /// `taskkill` ends a process with the code 1, and a job that is closed, with 0. By their ids,
