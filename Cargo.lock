@@ -1176,6 +1176,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1948,6 +1957,14 @@ dependencies = [
  "windows-native-keyring-store",
  "winsafe",
  "zeroize",
+]
+
+[[package]]
+name = "spelaion-macos-pac"
+version = "0.4.0"
+dependencies = [
+ "objc2-core-foundation",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

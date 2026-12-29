@@ -50,8 +50,9 @@ Several people and agents work at the same time: nobody pushes to `dev` or `main
 - **Nothing is sent again on its own.**
 
 ## Rust style
-- No `unsafe`: the workspace forbids it. Errors with `thiserror`; a message names what failed in
-  the person's terms.
+- No `unsafe`: the workspace forbids it. The one exception is `spelaion-macos-pac`, in one file
+  (`cfnetwork.rs`), each use with its reason; it grows only for what macOS says of its proxies.
+- Errors with `thiserror`; a message names what failed in the person's terms.
 - No lifetimes in public APIs; use owned types. Do not hold `Mutex` guards across `.await`.
 - Exhaustive `match` over our own enums: no `_ =>` that hides new variants.
 
