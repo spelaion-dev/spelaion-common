@@ -1686,8 +1686,9 @@ pub(crate) fn substitute(word: &str, host: &str, port: u16) -> Result<String, Co
 
 /// A hop's command and everything it starts: killed whole when the route closes or is
 /// dropped (ROUTE-3: they end with the session). On Unix the command leads its own process
-/// group, which is killed; on Windows it is in a job object that kills its processes when
-/// closed.
+/// group, which is killed; on Windows it is in a job object from before it runs, and closing the
+/// job kills its processes. Nothing is stopped by an id that may be another program's: the
+/// command's is its own until it is reaped, and [`Child::id`] gives none after that.
 pub(crate) struct HopProcess {
     child: Child,
     #[cfg(windows)]
@@ -1728,6 +1729,47 @@ impl Drop for HopProcess {
     }
 }
 
+/// Starts the command. On Windows it does not run yet: [`tie`] lets it.
+fn start(program: &str, args: &[String]) -> std::io::Result<Child> {
+    let mut process = tokio::process::Command::new(program);
+    process.args(args);
+    // Its own process group, so what it starts can be killed with it.
+    #[cfg(unix)]
+    process.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        process.creation_flags(CREATE_SUSPENDED);
+    }
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// Puts the command in a job object of its own, which ends every process in it when closed, and
+/// lets it run. One that ran before could start a process the job does not have.
+#[cfg(windows)]
+fn tie(child: &Child) -> std::io::Result<win32job::Job> {
+    use process_wrap::tokio::ChildWrapper;
+    use std::io::Error;
+    use std::os::windows::io::AsRawHandle;
+    let job = win32job::Job::create_with_limit_info(
+        win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
+    )
+    .map_err(Error::other)?;
+    let program = child
+        .process_handle()
+        .ok_or_else(|| Error::other("the command has already exited"))?;
+    // A handle is an address-sized value; the job only passes it to Windows.
+    job.assign_process(program.as_raw_handle() as isize)
+        .map_err(Error::other)?;
+    process_wrap::tokio::resume_process(program)?;
+    Ok(job)
+}
+
 fn spawn_command(
     command: &str,
     reached: &Target,
@@ -1748,44 +1790,21 @@ fn spawn_command(
         })
         .map_err(refused)?;
     let (program, args) = words.split_first().expect("command_words is never empty");
-    let mut process = tokio::process::Command::new(program);
-    process.args(args);
-    // Its own process group, so what it starts can be killed with it.
-    #[cfg(unix)]
-    process.process_group(0);
-    let mut child = process
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            refused(CommandProblem::NotLaunched {
+    let mut child = start(program, args).map_err(|e| {
+        refused(CommandProblem::NotLaunched {
+            program: program.clone(),
+            detail: e.to_string(),
+        })
+    })?;
+    #[cfg(windows)]
+    let job = match tie(&child) {
+        Ok(job) => Some(job),
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(refused(CommandProblem::NotTied {
                 program: program.clone(),
                 detail: e.to_string(),
-            })
-        })?;
-    #[cfg(windows)]
-    let job = {
-        let tied = (|| {
-            let job = win32job::Job::create_with_limit_info(
-                win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
-            )?;
-            let handle = child.raw_handle().ok_or(win32job::JobError::AssignFailed(
-                std::io::Error::other("the command has already exited"),
-            ))?;
-            job.assign_process(handle as isize)?;
-            Ok::<_, win32job::JobError>(job)
-        })();
-        match tied {
-            Ok(job) => Some(job),
-            Err(e) => {
-                let _ = child.start_kill();
-                return Err(refused(CommandProblem::NotTied {
-                    program: program.clone(),
-                    detail: e.to_string(),
-                }));
-            }
+            }));
         }
     };
     let stdout = child.stdout.take().expect("piped stdout");
@@ -1834,6 +1853,37 @@ mod tests {
         assert!(!accepts_server_channel(true, false), "not asked");
         assert!(!accepts_server_channel(false, true), "a jump server");
         assert!(!accepts_server_channel(false, false));
+    }
+
+    /// ROUTE-3 on Windows: however late the command is put in its job, what it starts is in it too,
+    /// and ends with the route. What it starts writes `late` if it is let live.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn what_a_hop_command_starts_at_once_does_not_escape_its_job() {
+        async fn appears(file: &std::path::Path, limit: Duration) -> bool {
+            let look = async {
+                while !file.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(limit, look).await.is_ok()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.cmd");
+        std::fs::write(
+            &other,
+            "@echo started>\"%~dp0started\"\r\n@ping -n 4 127.0.0.1 >nul\r\n@echo late>\"%~dp0late\"\r\n",
+        )
+        .unwrap();
+        let args = ["/d", "/c", "cmd", "/d", "/c", other.to_str().unwrap()].map(String::from);
+        let child = start("cmd", &args).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let job = Some(tie(&child).unwrap());
+        let started = appears(&dir.path().join("started"), Duration::from_secs(20)).await;
+        assert!(started, "it runs");
+        drop(HopProcess { child, job });
+        let late = appears(&dir.path().join("late"), Duration::from_secs(6)).await;
+        assert!(!late, "one escaped");
     }
 
     #[test]

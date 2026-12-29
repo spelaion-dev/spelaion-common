@@ -156,15 +156,8 @@ fn capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // No console window flashes up when a desktop app, which has none, runs it.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let deadline = Instant::now() + limit;
-    let (mut child, tree) = match ProcessTree::spawn(&mut command) {
+    let (mut child, mut tree) = match ProcessTree::spawn(&mut command) {
         Ok(started) => started,
         Err(error) => return (Err(not_run(error)), None),
     };
@@ -191,7 +184,9 @@ fn capture(
     }
     let (mut stdout, mut stderr, mut status) = (None, None, None);
     loop {
-        if status.is_none() {
+        // Not before both outputs were read: seeing that it ended reaps it, and on Unix its id,
+        // its group's, could be another program's by the time what it left is stopped.
+        if status.is_none() && stdout.is_some() && stderr.is_some() {
             match child.try_wait() {
                 Ok(exited) => status = exited,
                 Err(error) => {
@@ -406,5 +401,30 @@ mod tests {
         let command = "sleep 60 & echo fake-s3cret";
         let (result, tree, took) = shell_within(command, LIMIT);
         assert_stopped(&result, &tree, took);
+    }
+
+    /// On Unix what is left is stopped by the program's id, its group's. While its output is
+    /// waited for, a program that ended is not reaped, so nobody else can be given that id.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_ended_keeps_its_id_until_it_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("id");
+        let command = format!("sleep 60 & echo $$ >'{}'; echo fake-s3cret", file.display());
+        let run = std::thread::spawn(move || shell_within(&command, LIMIT));
+        let id = loop {
+            let written = std::fs::read_to_string(&file).unwrap_or_default();
+            if written.ends_with('\n') {
+                break written.trim().parse().unwrap();
+            }
+            std::thread::sleep(POLL);
+        };
+        // It has ended by now, and its limit is not over.
+        std::thread::sleep(LIMIT / 4);
+        let id = rustix::process::Pid::from_raw(id).unwrap();
+        let kept = rustix::process::test_kill_process(id);
+        let (result, tree, took) = run.join().unwrap();
+        assert_stopped(&result, &tree, took);
+        assert_eq!(kept, Ok(()), "its id was free to be another program's");
     }
 }

@@ -62,6 +62,8 @@ rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2"
+# Only to let a command run once it is in its job, which `std` cannot do without `unsafe`.
+process-wrap = { version = "11.1", default-features = false, features = ["creation-flags", "tokio1"] }
 
 [dev-dependencies]
 futures-util = "0.3"
