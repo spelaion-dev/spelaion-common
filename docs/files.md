@@ -45,6 +45,12 @@ one of these modules is an error.
   `secret` may be a key that a person chose, and hiding what it says would hide a change.
 - **Forget a secret with the same names it is read with** (`forget`, `read_or_move`, and `look`,
   which moves nothing), or an older entry brings it back.
+- **Delete a secret with `forget`, never with `Keychain::delete`, and say `NotForgotten`.** While
+  another program uses Windows' keychain, a deletion can be answered as done and the entry be there
+  again a moment later, for good. `forget` looks again and deletes it again; `NotForgotten` is a
+  secret that is still there, and the person has to know. It takes 0.3 s on Windows, and up to 8 s
+  for an entry this program wrote less than 8 s before: call it where waiting is no harm, and for
+  several entries call `forget_all`, which waits once.
 - **Give an old name only if no other folder can have written it.** `older_name` says so for the
   shared one; for a name a product gave on its own, `only_this_folder` is the same rule. The
   names a product used are the product's to know.
