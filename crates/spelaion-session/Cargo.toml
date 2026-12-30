@@ -15,5 +15,10 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
 
+# Its program is itself, which cannot start again from inside of a test's thread.
+[[test]]
+name = "a_real_session"
+harness = false
+
 [lints]
 workspace = true
