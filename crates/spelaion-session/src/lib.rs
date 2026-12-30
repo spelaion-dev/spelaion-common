@@ -42,7 +42,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::Message;
 use dbus::arg::Variant;
@@ -83,6 +83,13 @@ const NOBODY: [&str; 3] = [
 
 /// All that the session has to be asked in. It answers in some milliseconds.
 const LIMIT: Duration = Duration::from_secs(1);
+
+/// The most that systemd is waited for when it runs and its bus does not know of it yet: a bus begins with
+/// the first who uses it, and systemd comes to it after that, in some 2 ms.
+const COMES: Duration = Duration::from_millis(500);
+
+/// How long to ask it again in.
+const AGAIN: Duration = Duration::from_millis(5);
 
 /// The program itself and not its file's name, which is of another one, or of none, if it was updated or
 /// deleted since it started.
@@ -219,7 +226,7 @@ fn to_take(
     let Some(bus) = own_bus()? else {
         return Ok(BTreeMap::new());
     };
-    let session = asked(bus.socket.clone())?;
+    let session = asked(bus.clone())?;
     Ok(session.map_or_else(BTreeMap::new, |session| {
         lacking(takes, given, &session, &bus)
     }))
@@ -353,7 +360,7 @@ fn lost_name<'a>(now: &[u8], called: Option<&'a OsStr>) -> Option<&'a OsStr> {
 }
 
 /// The bus of a session.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Bus {
     /// Where the session is.
     place: PathBuf,
@@ -403,13 +410,13 @@ fn is_closed_to_others(user: u32, owner: u32, mode: u32) -> bool {
     [user, 0].contains(&owner) && mode & 0o022 == 0
 }
 
-/// What the session of the bus of `socket` has, as `NAME=value`. `None`: there is no systemd to ask.
-fn asked(socket: PathBuf) -> Result<Option<Vec<String>>, Why> {
+/// What the session of `bus` has, as `NAME=value`. `None`: there is no systemd to ask.
+fn asked(bus: Bus) -> Result<Option<Vec<String>>, Why> {
     let (tells, hears) = mpsc::channel();
     // The library has no limit for a bus that takes the connection and says nothing.
     let asks = std::thread::Builder::new().spawn(move || {
         // Nobody waits for it any more if it fails.
-        let _ = tells.send(ask(&socket));
+        let _ = tells.send(ask(&bus));
     });
     asks.map_err(|error| Why::NotSaid(error.to_string()))?;
     match hears.recv_timeout(LIMIT) {
@@ -418,15 +425,34 @@ fn asked(socket: PathBuf) -> Result<Option<Vec<String>>, Why> {
     }
 }
 
-fn ask(socket: &Path) -> Result<Option<Vec<String>>, String> {
+fn ask(bus: &Bus) -> Result<Option<Vec<String>>, String> {
     let why = |error: dbus::Error| error.message().unwrap_or("no reason").to_owned();
     let is_nobody = |error: &dbus::Error| error.name().is_some_and(|name| NOBODY.contains(&name));
-    let mut channel = match Channel::open_private(&address_of(socket)) {
+    let mut channel = match Channel::open_private(&address_of(&bus.socket)) {
         Ok(channel) => channel,
         Err(error) if is_nobody(&error) => return Ok(None),
         Err(error) => return Err(why(error)),
     };
     channel.register().map_err(why)?;
+    // Only systemd makes this folder, so inside of Flatpak nobody is waited for.
+    let comes = bus.place.join("systemd").is_dir();
+    let since = Instant::now();
+    let answer = loop {
+        // It is not this limit that counts, but the one of who waits for all of it.
+        match channel.send_with_reply_and_block(question()?, LIMIT * 2) {
+            Ok(answer) => break answer,
+            Err(error) if !is_nobody(&error) => return Err(why(error)),
+            Err(_) if comes && since.elapsed() < COMES => std::thread::sleep(AGAIN),
+            Err(_) => return Ok(None),
+        }
+    };
+    let session = answer.read1::<Variant<Vec<String>>>();
+    session
+        .map(|Variant(session)| Some(session))
+        .map_err(|error| error.to_string())
+}
+
+fn question() -> Result<Message, String> {
     let mut question = Message::new_method_call(
         "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1",
@@ -436,16 +462,7 @@ fn ask(socket: &Path) -> Result<Option<Vec<String>>, String> {
     .append2("org.freedesktop.systemd1.Manager", "Environment");
     // Where it is not running, nothing is started in its place.
     question.set_auto_start(false);
-    // It is not this limit that counts, but the one of who waits for all of it.
-    let answer = match channel.send_with_reply_and_block(question, LIMIT * 2) {
-        Ok(answer) => answer,
-        Err(error) if is_nobody(&error) => return Ok(None),
-        Err(error) => return Err(why(error)),
-    };
-    let session = answer.read1::<Variant<Vec<String>>>();
-    session
-        .map(|Variant(session)| Some(session))
-        .map_err(|error| error.to_string())
+    Ok(question)
 }
 
 #[cfg(test)]
@@ -453,7 +470,6 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
-    use std::time::Instant;
 
     use dbus::strings::ErrorName;
 
@@ -815,22 +831,26 @@ mod tests {
     }
 
     /// A place for sessions, with one of who runs the test, and its bus.
-    fn sessions() -> (tempfile::TempDir, u32, PathBuf, UnixListener) {
+    fn sessions() -> (tempfile::TempDir, u32, Bus, UnixListener) {
         let place = tempfile::tempdir().unwrap();
         let user = std::fs::metadata(place.path()).unwrap().uid();
         let folder = place.path().join(user.to_string());
         std::fs::create_dir(&folder).unwrap();
         let mode = std::fs::Permissions::from_mode(0o700);
         std::fs::set_permissions(&folder, mode).unwrap();
-        let bus = folder.join("bus");
-        let listener = UnixListener::bind(&bus).unwrap();
+        let socket = folder.join("bus");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let bus = Bus {
+            place: folder,
+            socket,
+        };
         (place, user, bus, listener)
     }
 
     #[test]
     fn only_a_bus_that_nobody_else_can_have_put_is_asked() {
         let (place, user, bus, _listener) = sessions();
-        let folder = bus.parent().unwrap();
+        let (folder, bus) = (&bus.place, &bus.socket);
         let found = |user| bus_of(user, place.path());
         let is_theirs_at = |socket: &Path| {
             let expected = Bus {
@@ -839,7 +859,7 @@ mod tests {
             };
             matches!(found(user), Ok(Some(found)) if found == expected)
         };
-        let is_theirs = || is_theirs_at(&bus);
+        let is_theirs = || is_theirs_at(bus);
         let is_refused = |user| matches!(found(user), Err(Why::NotOwn));
         assert!(is_theirs());
 
@@ -864,8 +884,8 @@ mod tests {
         // A link in that folder is theirs too. What it goes to has to be a bus, which is the one that
         // is asked.
         let kept = folder.join("kept");
-        std::fs::rename(&bus, &kept).unwrap();
-        std::os::unix::fs::symlink(&kept, &bus).unwrap();
+        std::fs::rename(bus, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, bus).unwrap();
         assert!(is_theirs_at(&kept));
         std::fs::remove_file(&kept).unwrap();
         std::fs::write(&kept, "").unwrap();
@@ -874,13 +894,13 @@ mod tests {
         // With none there is no session, which is nothing to complain of.
         std::fs::remove_file(&kept).unwrap();
         assert!(matches!(found(user), Ok(None)));
-        std::fs::remove_file(&bus).unwrap();
+        std::fs::remove_file(bus).unwrap();
         assert!(matches!(found(user), Ok(None)));
         assert!(matches!(found(4243), Ok(None)));
     }
 
-    /// A bus that takes one who comes, and answers what they ask with `answer`.
-    fn attend(listener: &UnixListener, answer: impl Fn(&Message) -> Message) {
+    /// A bus that takes one who comes, and answers what they ask with `answer` until they go.
+    fn attend(listener: &UnixListener, mut answer: impl FnMut(&Message) -> Message) {
         let (mut stream, _) = listener.accept().unwrap();
         // First they say who they are, in lines.
         loop {
@@ -901,9 +921,11 @@ mod tests {
             };
             stream.write_all(says.as_bytes()).unwrap();
         }
-        for serial in 1..=2 {
+        for serial in 1.. {
             let mut call = vec![0; 16];
-            stream.read_exact(&mut call).unwrap();
+            if stream.read_exact(&mut call).is_err() {
+                return;
+            }
             call.resize(Message::demarshal_bytes_needed(&call).unwrap(), 0);
             stream.read_exact(&mut call[16..]).unwrap();
             let call = Message::demarshal(&call).unwrap();
@@ -917,25 +939,37 @@ mod tests {
         }
     }
 
-    /// What is heard from a bus that answers so.
+    /// What is heard from a bus that answers so, where systemd `runs` or not.
     fn heard(
-        answer: impl Fn(&Message) -> Message + Send + 'static,
+        runs: bool,
+        answer: impl FnMut(&Message) -> Message + Send + 'static,
     ) -> Result<Option<Vec<String>>, Why> {
         let (_place, _, bus, listener) = sessions();
+        if runs {
+            std::fs::create_dir(bus.place.join("systemd")).unwrap();
+        }
         let attends = std::thread::spawn(move || attend(&listener, answer));
         let said = asked(bus);
         attends.join().unwrap();
         said
     }
 
+    fn is_not_here(call: &Message, name: &str) -> Message {
+        assert!(!call.get_auto_start());
+        let name = format!("org.freedesktop.DBus.Error.{name}");
+        call.error(&ErrorName::new(name).unwrap(), c"it is not here")
+    }
+
+    fn has_a_language(call: &Message) -> Message {
+        call.method_return()
+            .append1(Variant(vec!["LANG=C".to_owned()]))
+    }
+
     /// One after the other: the library says who it is to one bus at a time in the whole program, so
     /// the one that says nothing keeps the others waiting.
     #[test]
     fn what_a_bus_answers_is_told_apart_and_none_is_waited_for() {
-        let said = heard(|call| {
-            let session = vec!["LANG=C".to_owned()];
-            call.method_return().append1(Variant(session))
-        });
+        let said = heard(false, has_a_language);
         assert!(
             matches!(&said, Ok(Some(session)) if session == &["LANG=C"]),
             "{said:?}"
@@ -944,14 +978,32 @@ mod tests {
         // Where there is no systemd, as with OpenRC, it is not an error: if it were, nothing would be
         // sent there. It would be one if the bus tried to start it.
         for name in ["NameHasNoOwner", "ServiceUnknown"] {
-            let said = heard(move |call| {
-                assert!(!call.get_auto_start());
-                let name = format!("org.freedesktop.DBus.Error.{name}");
-                call.error(&ErrorName::new(name).unwrap(), c"it is not here")
-            });
+            let since = Instant::now();
+            let said = heard(false, move |call| is_not_here(call, name));
             assert!(matches!(said, Ok(None)), "{name}: {said:?}");
+            assert!(since.elapsed() < COMES, "nobody is waited for");
         }
-        let said = heard(|call| {
+
+        // The bus begins with the first who uses it, and systemd comes to it a moment later.
+        for name in ["NameHasNoOwner", "ServiceUnknown"] {
+            let mut asked = 0;
+            let said = heard(true, move |call| {
+                asked += 1;
+                if asked < 4 {
+                    is_not_here(call, name)
+                } else {
+                    has_a_language(call)
+                }
+            });
+            assert!(matches!(&said, Ok(Some(_))), "{name}: {said:?}");
+        }
+        // This bus is not the one of that systemd, which never comes.
+        let since = Instant::now();
+        let said = heard(true, |call| is_not_here(call, "NameHasNoOwner"));
+        assert!(matches!(said, Ok(None)), "{said:?}");
+        assert!(since.elapsed() >= COMES, "{:?}", since.elapsed());
+
+        let said = heard(false, |call| {
             let name = ErrorName::new("org.freedesktop.DBus.Error.AccessDenied").unwrap();
             call.error(&name, c"no")
         });
@@ -977,7 +1029,7 @@ mod tests {
     fn a_bus_that_nobody_attends_is_no_session() {
         let (_place, _, bus, listener) = sessions();
         drop(listener);
-        assert!(bus.exists());
+        assert!(bus.socket.exists());
         assert!(matches!(asked(bus), Ok(None)));
     }
 }
