@@ -27,8 +27,11 @@ fn udp(port: u16) -> Knock {
     }
 }
 
-/// When each local port heard its knock, by its place in the sequence.
-type Heard = Arc<Mutex<Vec<(usize, Instant)>>>;
+/// When each local port heard its knock, on tokio's clock, by its place in the sequence.
+type Heard = Arc<Mutex<Vec<(usize, tokio::time::Instant)>>>;
+
+/// How long a knock on this machine may take to be heard.
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// Held by each test that knocks or listens on a local port. Tests run at once, and one knocks
 /// a port it bound and let go of: another could bind that same port for a listener of its own
@@ -40,7 +43,10 @@ async fn listen_tcp(place: usize, heard: Heard) -> u16 {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((_, _)) = listener.accept().await {
-            heard.lock().unwrap().push((place, Instant::now()));
+            heard
+                .lock()
+                .unwrap()
+                .push((place, tokio::time::Instant::now()));
         }
     });
     port
@@ -52,13 +58,25 @@ async fn listen_udp(place: usize, heard: Heard) -> u16 {
     tokio::spawn(async move {
         let mut buffer = [0u8; 16];
         while socket.recv_from(&mut buffer).await.is_ok() {
-            heard.lock().unwrap().push((place, Instant::now()));
+            heard
+                .lock()
+                .unwrap()
+                .push((place, tokio::time::Instant::now()));
         }
     });
     port
 }
 
-#[tokio::test]
+/// Runs `wait` with tokio's paused clock stopped: it does not move on by itself while a
+/// blocking task runs (tokio's `pause`, "Preventing auto-advance").
+async fn with_the_clock_stopped(wait: impl FnOnce() + Send + 'static) {
+    tokio::task::spawn_blocking(wait).await.unwrap();
+}
+
+/// On tokio's paused clock, which moves on only once the last knock sent was heard. So a
+/// machine that is slow to say that a knock came changes no time here: CI read 59 µs between
+/// two knocks sent 150 ms apart.
+#[tokio::test(start_paused = true)]
 async fn the_ports_are_knocked_in_order_with_the_pause_after_each() {
     let _ports = LOCAL_PORTS.lock().await;
     let heard: Heard = Arc::default();
@@ -71,29 +89,46 @@ async fn the_ports_are_knocked_in_order_with_the_pause_after_each() {
         knocks: vec![tcp(first), udp(second), tcp(third), udp(fourth)],
         pause,
     };
-    let started = Instant::now();
-    knock("127.0.0.1", &sequence).await;
-    let took = started.elapsed();
-    // The pause follows the last knock too, so the host has time to open its port.
-    assert!(took >= pause * 4, "{took:?}");
-    assert!(took < pause * 4 + Duration::from_secs(2), "{took:?}");
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
     // What reached a listener before the sequence started came from something else.
-    let heard: Vec<(usize, Instant)> = heard
+    heard.lock().unwrap().clear();
+    let started = tokio::time::Instant::now();
+    let knocking = tokio::spawn(async move {
+        knock("127.0.0.1", &sequence).await;
+        started.elapsed()
+    });
+    for knocks in 1..=4 {
+        let heard = heard.clone();
+        with_the_clock_stopped(move || {
+            let since = Instant::now();
+            while heard.lock().unwrap().len() < knocks {
+                assert!(since.elapsed() < LIMIT, "knock {knocks} was not heard");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await;
+        tokio::time::sleep_until(started + pause * knocks as u32).await;
+    }
+    // The pause follows the last knock too, so the host has time to open its port.
+    assert_eq!(knocking.await.unwrap(), pause * 4);
+
+    // Time for a knock too many to be heard.
+    with_the_clock_stopped(|| std::thread::sleep(Duration::from_millis(100))).await;
+    let heard: Vec<(usize, Duration)> = heard
         .lock()
         .unwrap()
         .iter()
-        .copied()
-        .filter(|(_, at)| *at >= started)
+        .map(|(place, at)| (*place, *at - started))
         .collect();
-    let order: Vec<usize> = heard.iter().map(|(place, _)| *place).collect();
-    assert_eq!(order, [0, 1, 2, 3], "each port once, in order");
-    for pair in heard.windows(2) {
-        let gap = pair[1].1 - pair[0].1;
-        // Arrival times wobble a little around the pause; never by much less.
-        assert!(gap >= pause - Duration::from_millis(30), "{gap:?}");
-    }
+    assert_eq!(
+        heard,
+        [
+            (0, Duration::ZERO),
+            (1, pause),
+            (2, pause * 2),
+            (3, pause * 3)
+        ],
+        "each port once, in order, the pause after each"
+    );
 }
 
 #[tokio::test]
