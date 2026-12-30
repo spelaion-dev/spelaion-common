@@ -20,6 +20,10 @@
 # telling. Its Cargo.toml is where `unsafe` is allowed.
 /crates/spelaion-macos-pac/                 @petilolz @frglez
 
+# Whose session a program asks what it lacks, and the closed list of what may be taken of it: nothing
+# that says what to load or to run, and nothing of somebody else.
+/crates/spelaion-session/                   @petilolz @frglez
+
 # SSH host keys: known_hosts, their verification and acceptance.
 /crates/**/*known_hosts*    @petilolz @frglez
 /crates/**/*host_key*       @petilolz @frglez

@@ -1976,6 +1976,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spelaion-session"
+version = "0.4.0"
+dependencies = [
+ "dbus",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "spelaion-testing"
 version = "0.4.0"
 

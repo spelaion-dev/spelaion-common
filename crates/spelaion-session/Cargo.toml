@@ -1,0 +1,19 @@
+[package]
+name = "spelaion-session"
+description = "What a program that was started with almost nothing lacks of the person's session, on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The person's systemd is asked with the library that the keychain already brings (spelaion-files).
+dbus = "0.9"
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
