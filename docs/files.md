@@ -48,9 +48,18 @@ one of these modules is an error.
 - **Delete a secret with `forget`, never with `Keychain::delete`, and say `NotForgotten`.** While
   another program uses Windows' keychain, a deletion can be answered as done and the entry be there
   again a moment later, for good. `forget` looks again and deletes it again; `NotForgotten` is a
-  secret that is still there, and the person has to know. It takes 0.3 s on Windows, and up to 8 s
-  for an entry this program wrote less than 8 s before: call it where waiting is no harm, and for
-  several entries call `forget_all`, which waits once.
+  secret that is still there, and the person has to know.
+- **`forget` waits on Windows**, and blocks its thread: 0.3 s if the entry was there, and up to 8 s
+  if this program wrote it less than 8 s before. No time if it was not there. So:
+  - **For several entries call `forget_all`**, which waits once: 30 entries take 0.3 s, and 9 s one
+    at a time. Never call `forget` in a loop.
+  - **Never call either with a lock held**, nor on an async runtime's thread.
+  - What this program saves in the entry meanwhile stays. What another program saves in it in that
+    time is deleted: it cannot be told from an older value that came back.
+- **On Windows a call to the keychain that does not answer makes every other of the program wait**,
+  as there is one at a time. Where the person waits for one, give the wait a limit of its own.
+- **A `Keychain` that wraps `SystemKeychain` passes on all of its methods**, also those the trait
+  gives: with the trait's, `forget` would trust the first answer.
 - **Give an old name only if no other folder can have written it.** `older_name` says so for the
   shared one; for a name a product gave on its own, `only_this_folder` is the same rule. The
   names a product used are the product's to know.
