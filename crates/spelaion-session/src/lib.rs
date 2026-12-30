@@ -27,7 +27,8 @@
 //!   asks again if the session did not have all of it, and waits as long once more.
 //! - **It is the same program**, also if its file was updated or deleted in the meantime: the same process,
 //!   with the same arguments. Its name is the one that it was called by (the last part of its first
-//!   argument), which is almost always its file's.
+//!   argument), which is almost always its file's. If nobody may read its file, it stays `exe`: the
+//!   system does not let it say its name.
 //! - A proxy can have a password: what is taken is never said, nor is it in the arguments. What the
 //!   program starts later does have it, as all that it was started with.
 //!
@@ -39,6 +40,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::fs::Metadata;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -117,7 +119,8 @@ pub enum Variable {
     /// program was given one.
     Proxy,
     /// `SSH_AUTH_SOCK`, by which the SSH agent is found. One that was given with nothing in it was given
-    /// too: it is how to go without an agent.
+    /// too: it is how to go without an agent. The session's is only taken if it is a socket that is there
+    /// and is of who the program runs as, and where it says a link, it is what the link goes to.
     SshAgent,
 }
 
@@ -239,8 +242,33 @@ fn to_take(
     };
     let session = asked(bus.clone())?;
     Ok(session.map_or_else(BTreeMap::new, |session| {
+        let session = with_their_agent(session, bus.user);
         lacking(takes, given, &session, &bus)
     }))
+}
+
+/// The `session` of `user` without its SSH agent, if that is not a socket that is there and is theirs. The
+/// session may still say where one was, and in `/tmp` anybody can put another in its place.
+fn with_their_agent(session: Vec<String>, user: u32) -> Vec<String> {
+    let lines = session.into_iter().filter_map(|line| {
+        let Some((SSH_AGENT, agent)) = line.split_once('=') else {
+            return Some(line);
+        };
+        let socket = socket_of(user, Path::new(agent))?;
+        Some(format!("{SSH_AGENT}={}", socket.to_str()?))
+    });
+    lines.collect()
+}
+
+/// The socket at `path`, if it is of `user`. As with the bus, a link is not left for later, when it may go
+/// to another one: it is where the link goes.
+fn socket_of(user: u32, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let socket = std::fs::canonicalize(path).ok()?;
+    let about = std::fs::symlink_metadata(&socket).ok()?;
+    is_socket_of(user, &about).then_some(socket)
 }
 
 /// Whether, because of `why`, a program that was `given` some may go directly where the session has a
@@ -339,8 +367,9 @@ fn address_of(socket: &Path) -> String {
 /// In the same process, so its client still has it. It only returns if it could not.
 fn start_again(lacks: BTreeMap<&'static str, OsString>) -> io::Error {
     // It would be the loader that starts again, with the program's first argument as the program.
-    if std::fs::read_link(ITSELF).is_ok_and(|file| is_a_loader(&file)) {
-        return io::Error::other("it was started through the system's loader");
+    if !is_what_was_started() {
+        let why = "it was started through the system's loader, or it cannot be told";
+        return io::Error::other(why);
     }
     let mut arguments = std::env::args_os();
     let mut again = Command::new(ITSELF);
@@ -350,12 +379,43 @@ fn start_again(lacks: BTreeMap<&'static str, OsString>) -> io::Error {
     again.args(arguments).envs(lacks).exec()
 }
 
-/// Whether `file` is what loads the programs of the system (`ld-linux-x86-64.so.2`, `ld64.so.1`), by which
-/// some bundles start theirs. That of musl is its whole library: `ld-musl-x86_64.so.1` is a link to it.
-fn is_a_loader(file: &Path) -> bool {
-    let name = file.file_name().unwrap_or_default().as_bytes();
-    let of_loaders: [&[u8]; 4] = [b"ld-", b"ld.so", b"ld64.so", b"libc."];
-    of_loaders.iter().any(|begins| name.starts_with(begins))
+/// Whether this program is what would start again. It is not where the system's loader was told to start it
+/// (`ld-linux-x86-64.so.2 a-program`), as some bundles do, whatever they call the loader: what was started
+/// is then the loader. Where it cannot be known it is not either: it would not start at all.
+fn is_what_was_started() -> bool {
+    let (Ok(started), Ok(maps)) = (std::fs::read_link(ITSELF), std::fs::read("/proc/self/maps"))
+    else {
+        return false;
+    };
+    let here = is_what_was_started as *const () as usize;
+    has_the_code(&started, &maps, here)
+}
+
+/// Whether what is at `address` was read from `file`, by the `maps` of a process. The system writes the
+/// name of a file in the same way in both, also if it was deleted, but for the ends of line. The number of
+/// the file would not do: in some file systems (btrfs) it is not the same one in both.
+fn has_the_code(file: &Path, maps: &[u8], address: usize) -> bool {
+    let is_here = |range: &[u8]| {
+        let (from, to) = std::str::from_utf8(range).ok()?.split_once('-')?;
+        let number = |text| usize::from_str_radix(text, 16).ok();
+        Some((number(from)?..number(to)?).contains(&address))
+    };
+    // `from-to permissions offset device number   file`, whose name may have spaces.
+    let name = maps.split(|&byte| byte == b'\n').find_map(|line| {
+        let mut fields = line.splitn(6, |&byte| byte == b' ');
+        is_here(fields.next()?)?.then(|| fields.nth(4).unwrap_or_default())
+    });
+    let ends_of_line = |&byte: &u8| match byte {
+        b'\n' => b"\\012".to_vec(),
+        _ => vec![byte],
+    };
+    let file: Vec<u8> = file
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .flat_map(ends_of_line)
+        .collect();
+    name.is_some_and(|name| name.trim_ascii_start() == file)
 }
 
 /// The system calls a program as the file that it was started by, so one that started again is `exe`, and
@@ -385,6 +445,8 @@ fn lost_name<'a>(now: &[u8], called: Option<&'a OsStr>) -> Option<&'a OsStr> {
 /// The bus of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Bus {
+    /// Who the program runs as.
+    user: u32,
     /// Where the session is.
     place: PathBuf,
     /// It is not there if what is there is a link.
@@ -393,8 +455,7 @@ struct Bus {
 
 /// The bus of the person that this program runs as, which root has none of.
 fn own_bus() -> Result<Option<Bus>, Why> {
-    // Its owner is who the program runs as. It is root's in one that runs as another than who
-    // started it.
+    // Its owner is who the program runs as, also in one that runs as another than who started it.
     match std::fs::metadata("/proc/self") {
         Ok(this) if this.uid() != 0 => bus_of(this.uid(), Path::new("/run/user")),
         Ok(_) | Err(_) => Ok(None),
@@ -418,13 +479,20 @@ fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, Why> {
     };
     let is_theirs = around.is_dir()
         && is_closed_to_others(user, around.uid(), around.mode())
-        && about.file_type().is_socket()
-        && about.uid() == user;
+        && is_socket_of(user, &about);
     if is_theirs {
-        Ok(Some(Bus { place, socket }))
+        Ok(Some(Bus {
+            user,
+            place,
+            socket,
+        }))
     } else {
         Err(Why::NotOwn)
     }
+}
+
+fn is_socket_of(user: u32, about: &Metadata) -> bool {
+    about.file_type().is_socket() && about.uid() == user
 }
 
 /// Whether nobody but `user` can have put what is in a folder of `owner` with this `mode`. Root can, which
@@ -449,7 +517,8 @@ fn asked(bus: Bus) -> Result<Option<Vec<String>>, Why> {
 }
 
 fn ask(bus: &Bus) -> Result<Option<Vec<String>>, String> {
-    let why = |error: dbus::Error| error.message().unwrap_or("no reason").to_owned();
+    // Only which error it is. The rest of it is a text of who is at the bus.
+    let why = |error: dbus::Error| error.name().unwrap_or("no reason").to_owned();
     let is_nobody = |error: &dbus::Error| error.name().is_some_and(|name| NOBODY.contains(&name));
     let channel = match Channel::open_private(&address_of(&bus.socket)) {
         Ok(channel) => channel,
@@ -549,6 +618,7 @@ mod tests {
     fn takes_of(list: &Takes, given: Variables, session: &[&str]) -> Vec<(&'static str, OsString)> {
         let session: Vec<_> = session.iter().map(|&line| line.to_owned()).collect();
         let bus = Bus {
+            user: 1000,
             place: "/run/user/1000".into(),
             socket: "/run/user/1000/bus".into(),
         };
@@ -847,27 +917,67 @@ mod tests {
     }
 
     #[test]
-    fn a_loader_is_told_from_a_program() {
-        for file in [
-            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "/usr/lib/ld-linux-aarch64.so.1",
-            "/usr/lib/x86_64-linux-gnu/ld-2.31.so",
-            "/lib/ld-musl-x86_64.so.1",
-            "/usr/bin/ld.so",
-            "/usr/lib/ld64.so.1",
-            "/usr/lib/libc.so",
-            "/usr/lib/libc.musl-x86_64.so.1",
+    fn what_was_started_is_told_by_where_the_code_is() {
+        let maps = b"\
+            55d0c0000000-55d0c0004000 r--p 00000000 08:30 1694                       /opt/a program\n\
+            55d0c0004000-55d0c0008000 r-xp 00004000 08:30 1694                       /opt/a program\n\
+            7f0000000000-7f0000002000 r-xp 00000000 00:2d 7 /tmp/two\\012lines (deleted)\n\
+            7f0000002000-7f0000004000 rw-p 00000000 00:00 0 \n\
+            7f0000004000-7f0000006000 r-xp 00001000 08:30 9                          /opt/interp\n\
+            7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0                          [vdso]\n";
+        for (file, address) in [
+            ("/opt/a program", 0x55d0_c000_4000),
+            ("/opt/a program", 0x55d0_c000_7fff),
+            ("/tmp/two\nlines (deleted)", 0x7f00_0000_0000),
+            ("/opt/interp", 0x7f00_0000_4000),
         ] {
-            assert!(is_a_loader(Path::new(file)), "{file}");
+            assert!(has_the_code(Path::new(file), maps, address), "{file}");
         }
-        for file in [
-            "/usr/bin/a-program",
-            "/usr/bin/ld",
-            "/opt/ld-a/program",
-            "/usr/bin/gold",
-            "/",
+        // The loader, by any name, with the code of a program; what is of no file, and nothing.
+        for (file, address) in [
+            ("/opt/interp", 0x55d0_c000_4000),
+            ("/opt/a program", 0x55d0_c000_8000),
+            ("/opt/a", 0x55d0_c000_4000),
+            ("program", 0x55d0_c000_4000),
+            ("/opt/a program", 0x1000),
+            ("/opt/a program", 0x7f00_0000_2000),
         ] {
-            assert!(!is_a_loader(Path::new(file)), "{file}");
+            assert!(!has_the_code(Path::new(file), maps, address), "{file}");
+        }
+        assert!(is_what_was_started(), "the program of the tests");
+    }
+
+    #[test]
+    fn only_an_agent_that_is_there_and_theirs_is_taken() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(place.path()).unwrap();
+        let user = std::fs::metadata(&folder).unwrap().uid();
+        let socket = folder.join("ssh");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let line = |socket: &Path| format!("SSH_AUTH_SOCK={}", socket.display());
+        let other = || "SSH_AUTH_SOCKET=/a".to_owned();
+        let of = |user, said: &Path| with_their_agent(vec![other(), line(said)], user);
+        assert_eq!(of(user, &socket), [other(), line(&socket)]);
+
+        // One that somebody else put where the session says that it was.
+        assert_eq!(of(user + 1, &socket), [other()]);
+
+        // By the time that it is used, the link may go to another one.
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        assert_eq!(of(user, &link), [other(), line(&socket)]);
+
+        let file = folder.join("file");
+        std::fs::write(&file, "").unwrap();
+        for no_agent in [&file, &folder, &folder.join("nothing")] {
+            assert_eq!(of(user, no_agent), [other()], "{}", no_agent.display());
+        }
+        // It would depend on where the program was started.
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count() - 1);
+        let from_here = format!("{up}{}", socket.strip_prefix("/").unwrap().display());
+        assert!(Path::new(&from_here).exists());
+        for no_path in ["", &from_here] {
+            assert_eq!(of(user, Path::new(no_path)), [other()], "{no_path:?}");
         }
     }
 
@@ -901,6 +1011,7 @@ mod tests {
         let socket = folder.join("bus");
         let listener = UnixListener::bind(&socket).unwrap();
         let bus = Bus {
+            user,
             place: folder,
             socket,
         };
@@ -914,6 +1025,7 @@ mod tests {
         let found = |user| bus_of(user, place.path());
         let is_theirs_at = |socket: &Path| {
             let expected = Bus {
+                user,
                 place: folder.to_owned(),
                 socket: socket.to_owned(),
             };
@@ -1067,9 +1179,15 @@ mod tests {
 
         let said = heard(false, |call| {
             let name = ErrorName::new("org.freedesktop.DBus.Error.AccessDenied").unwrap();
-            call.error(&name, c"no")
+            call.error(&name, c"what somebody wrote")
         });
-        assert!(matches!(said, Err(Why::NotSaid(_))), "{said:?}");
+        // Which one it is, and nothing of what who is at the bus writes.
+        let problem = said.unwrap_err().to_string();
+        assert!(
+            problem.ends_with(": org.freedesktop.DBus.Error.AccessDenied"),
+            "{problem}"
+        );
+        assert!(!problem.contains("wrote"), "{problem}");
 
         // It takes the connection and goes away.
         let (_place, _, bus, listener) = sessions();

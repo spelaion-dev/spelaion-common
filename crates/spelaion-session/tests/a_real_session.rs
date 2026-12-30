@@ -20,6 +20,7 @@ mod linux {
     use std::ffi::OsStr;
     use std::io::Write as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -41,9 +42,14 @@ mod linux {
     /// What the session is told that it has, and is taken away at the end.
     const OF_THE_SESSION: [&str; 4] = [DESKTOP, SSH_AGENT, PROXY, "LD_PRELOAD"];
 
-    const THEIR_AGENT: &str = "/run/of-the-session/ssh";
+    const THEIR_AGENT: &str = "/tmp/spelaion-session-test/ssh";
     const THEIR_PROXY: &str = "http://ana:hunter2@proxy.test:3128";
     const WHAT_THE_CLIENT_SAYS: &str = "what the client says";
+
+    /// Beside the name of the variable, so that nobody sets it only because it is asked for.
+    const WARNING: &str = "It is not for your own machine: with it, this test changes the session of who \
+                           runs it, stops their bus and leaves it all changed. It is for one that is \
+                           thrown away (testing/docker/README.md).";
 
     type Variables<'a> = &'a [(&'a str, &'a str)];
 
@@ -56,10 +62,7 @@ mod linux {
             std::env::var_os("SPELAION_TEST_SESSION").as_deref(),
             std::env::var_os("SPELAION_TEST_REQUIRE").as_deref(),
         ) {
-            eprintln!(
-                "SKIPPED: SPELAION_TEST_SESSION is not 1 (testing/docker/README.md). Skipped is not \
-                 tested."
-            );
+            eprintln!("SKIPPED: SPELAION_TEST_SESSION is not 1. {WARNING} Skipped is not tested.");
             return;
         }
         let person = std::fs::metadata("/proc/self").unwrap().uid();
@@ -68,11 +71,16 @@ mod linux {
             "the session has to be of a person, and not of root"
         );
         let place = format!("/run/user/{person}");
+        let folder = Path::new(THEIR_AGENT).parent().unwrap();
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir(folder).unwrap();
+        let _agent = UnixListener::bind(THEIR_AGENT).unwrap();
 
         for (what, tries) in [
             ("it takes what it lacks", takes_what_it_lacks as fn(&str)),
             ("one that is the first to use the bus", is_the_first),
             ("what was given is kept", keeps_what_was_given),
+            ("an SSH agent that is not theirs", is_not_their_agent),
             ("one that goes by the proxy", goes_by_the_proxy),
             ("one that was deleted", is_deleted),
             ("one that the loader starts", is_started_by_the_loader),
@@ -85,6 +93,7 @@ mod linux {
             tries(&place);
         }
         session(&place, &[]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Only by its exact value: nobody is to have their session changed by a variable that they emptied.
@@ -94,7 +103,7 @@ mod linux {
         let has_to = require.is_some_and(|value| !value.is_empty() && value != "0");
         assert!(
             may || !has_to,
-            "SPELAION_TEST_SESSION is not 1, and SPELAION_TEST_REQUIRE says every test must run"
+            "SPELAION_TEST_SESSION is not 1, and SPELAION_TEST_REQUIRE says every test must run. {WARNING}"
         );
         may
     }
@@ -324,6 +333,28 @@ mod linux {
         assert!(!program.exists() && !ran.exists());
     }
 
+    /// What the session says may be of another day.
+    fn is_not_their_agent(place: &str) {
+        let folder = tempfile::tempdir().unwrap();
+        let at = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+        let _theirs = UnixListener::bind(at("theirs")).unwrap();
+        let _another = UnixListener::bind(at("another")).unwrap();
+        std::os::unix::fs::symlink(at("theirs"), at("link")).unwrap();
+        run("sudo", &["chown", "nobody", &at("another")]);
+        for (said, taken) in [
+            ("theirs", Some("theirs")),
+            ("link", Some("theirs")),
+            ("another", None),
+            ("nothing", None),
+        ] {
+            session(place, &[(SSH_AGENT, &at(said))]);
+            let told = starts(BY_THE_AGENT, &little());
+            told.is_the_same();
+            assert_eq!(told.has(SSH_AGENT), taken.map(at).as_deref(), "{said}");
+            assert!(told.has(BUS).is_some(), "{said}");
+        }
+    }
+
     /// What would start again is the loader, and not the program.
     fn is_started_by_the_loader(place: &str) {
         session(place, ALL_OF_IT);
@@ -332,13 +363,20 @@ mod linux {
             .lines()
             .filter_map(|line| line.split_whitespace().nth(5));
         let is_loader = |file: &&str| file.rsplit('/').next().unwrap().starts_with("ld-");
-        let mut loader = Command::new(files.into_iter().find(is_loader).unwrap());
-        loader.env_clear().envs(little());
-        let told = tells(loader.arg(std::env::current_exe().unwrap()), BY_THE_AGENT);
-        told.is_the_same();
-        assert!(told.took_these(&little()).is_empty());
-        let problem = told.says("problem").unwrap_or_default();
-        assert!(problem.contains("the system's loader"), "{problem}");
+        let loader = files.into_iter().find(is_loader).unwrap();
+        // Some bundles bring their own, with the name that they like.
+        let folder = tempfile::tempdir().unwrap();
+        let of_a_bundle = folder.path().join("interp");
+        std::fs::copy(loader, &of_a_bundle).unwrap();
+        for loader in [Path::new(loader), &of_a_bundle] {
+            let mut starts = Command::new(loader);
+            starts.env_clear().envs(little());
+            let told = tells(starts.arg(std::env::current_exe().unwrap()), BY_THE_AGENT);
+            told.is_the_same();
+            assert!(told.took_these(&little()).is_empty());
+            let problem = told.says("problem").unwrap_or_default();
+            assert!(problem.contains("the system's loader"), "{problem}");
+        }
     }
 
     fn is_not_answered(place: &str) {
