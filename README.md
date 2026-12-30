@@ -11,6 +11,7 @@ The code that the three Spelaion products share:
 | `spelaion-secret` | `Secret`, the type of a password in both: never printed nor serialized, wiped when dropped. Each gives it as its own, so a product names neither this crate nor its version | Here |
 | `spelaion-files` | The files a team shares in `.spelaion/`: formats, variables, secret references, trust snapshots, atomic writes | Here: [`docs/files.md`](docs/files.md) |
 | `spelaion-macos-pac` | What the automatic proxy file (PAC) of macOS says for one server, asked of the system. It has code only on macOS, and is the only crate with `unsafe` | Here |
+| `spelaion-session` | What a program that was started with almost nothing, as an agent's program does, lacks of the person's session. It has code only on Linux | Here |
 
 What goes in each crate, what stays in the products and why:
 [ADR-001 of SpelaionAPI](https://github.com/spelaion-dev/spelaionapi/blob/dev/docs/adr/0001-shared-code.md).
@@ -56,6 +57,7 @@ Every product's copy was Apache-2.0. Each row is added by the pull request that 
 | `crates/spelaion-files`: `keychain_names`, the time limit of `secret_programs` | SpelaionDB, `crates/spelaion-config`: `accounts`, `identity`, `secrets` | `1057086ca86bec64d7edc53d44bd63c728a996fb` |
 | `crates/spelaion-files`: `secret_process` | SpelaionDB, `crates/spelaion-ssh/src/process_tree.rs` | the same |
 | `crates/spelaion-files`: the load rules of `before` | SpelaionDB, `crates/spelaion-config`: `before`, `model` | `73dc4d56363239aa2d92e1177decfbf94c3cd877` |
+| `crates/spelaion-session` | SpelaionAPI, `crates/spelaionapi-mcp/src/session.rs` | `a7919d9ef56e1d5d783fce6cd679282ce81416fd` |
 | `crates/spelaion-files/tests/fixtures/shared` | SpelaionDB's files, through SpelaionSSH's `tests/fixtures/spelaiondb` | its `README.md` says |
 
 The transport's code came unchanged; only comments that pointed at SpelaionSSH's documents and the
@@ -69,11 +71,11 @@ The shared files were separated from the products' own models, so their code did
 ## Which products still hold a copy
 From the first tag, shared code changes here, and the old copies receive fixes only.
 
-| Product | Transport | Shared files |
-|---|---|---|
-| SpelaionSSH | `crates/spelaion-transport` | `crates/spelaionssh-config` |
-| SpelaionDB | `crates/spelaion-ssh` | `crates/spelaion-config` |
-| SpelaionAPI | none | none |
+| Product | Transport | Shared files | The session on Linux |
+|---|---|---|---|
+| SpelaionSSH | `crates/spelaion-transport` | `crates/spelaionssh-config` | none |
+| SpelaionDB | `crates/spelaion-ssh` | `crates/spelaion-config` | none |
+| SpelaionAPI | none | none | `crates/spelaionapi-mcp/src/session.rs` |
 
 ## Contributing
 See [`CONTRIBUTING.md`](CONTRIBUTING.md). Security problems: [`SECURITY.md`](SECURITY.md).
