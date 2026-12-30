@@ -200,6 +200,16 @@ jobs:
           echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
           echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
           echo "SPELAION_TEST_SSH_AGENT=1" >> "$GITHUB_ENV"
+      # spelaion-session's test with a real session, which it changes: this job's machine is thrown
+      # away. The image may come without the bus of a person's own session.
+      - name: Let the session's test change this runner's
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends dbus-user-session
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          systemctl --user daemon-reload
+          systemctl --user start dbus.socket
+          echo "SPELAION_TEST_SESSION=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - name: The servers' state and logs
         if: failure()

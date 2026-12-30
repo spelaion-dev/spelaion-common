@@ -81,6 +81,7 @@ turns a missing variable into a failure.
 | `SPELAION_TEST_KEYS` | `testing/docker/keys` | the generated keys and `known_hosts`; a relative path is taken from the repository's root (an environment's `test.env` gives an absolute one) |
 | `SPELAION_TEST_REQUIRE` | unset | `1`: a missing variable fails the test instead of skipping it |
 | `SPELAION_TEST_SSH_AGENT` | unset (not in `test.env`) | the agent tests run, and put their keys into an agent: on Unix the one of `$SSH_AUTH_SOCK` (any value; the route test also wants `id_agent` loaded with `ssh-add`), on Windows `openssh` (the ssh-agent service) or `pageant`. CI's Linux job starts an agent and sets it |
+| `SPELAION_TEST_SESSION` | unset (not in `test.env`) | `1`, and nothing else: `spelaion-session`'s test with a real session runs, on Linux. It needs none of these servers, but a `systemd` of the person's, `dbus-user-session` and `sudo` without a password. **It changes the session of who runs it and leaves it changed**, so only on a machine that is thrown away: CI's Linux job sets it |
 
 [`test.env`](test.env) holds them all. From the repository's root, in bash:
 
