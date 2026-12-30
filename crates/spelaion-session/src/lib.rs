@@ -9,21 +9,25 @@
 //! nothing else has to know. It has code only on Linux.
 //!
 //! - **Only what the program says is taken** ([`Takes`]), of the few that there are here
-//!   ([`Variable`]). None says which program or library to load is, nor is an address of the bus that
-//!   starts a program taken.
+//!   ([`Variable`]). None of them says what program to run or what library to load, and an address of
+//!   the bus that could start a program is not taken.
 //! - **What the program was given goes first**, and the proxy's go together: with one of them given,
 //!   none is taken. A `no_proxy` of the session beside a proxy that was given would send elsewhere.
 //!   One that was given with nothing in it wants no proxy, and the desktop is not taken either. The
-//!   same with the SSH agent: one with nothing in it wants none.
+//!   same with the SSH agent: one with nothing in it wants none. For the desktop, the bus and the
+//!   folder, which are nothing without something in them, an empty one is as none.
 //! - **It is only asked of the bus of who the program runs as**, and nothing is for root: with
 //!   `sudo`, the session is of somebody else.
 //! - **It never keeps the program from starting.** With nothing to take it goes on as it was started,
 //!   and so it does with no answer in a second. But then it is told ([`NotJoined`]).
+//! - **It takes some milliseconds.** A systemd that runs and has not come to its bus yet is waited for,
+//!   half a second at most. If it does not come, it is as if there were none, which is not told.
 //! - **It ends**: it only starts again with something that it lacked, which it then has. No mark is
 //!   left, which the programs that are started later would have too. So the one that started again
 //!   asks again if the session did not have all of it, and waits as long once more.
 //! - **It is the same program**, also if its file was updated or deleted in the meantime: the same process,
-//!   with the same arguments and the same name.
+//!   with the same arguments. Its name is the one that it was called by (the last part of its first
+//!   argument), which is almost always its file's.
 //! - A proxy can have a password: what is taken is never said, nor is it in the arguments. What the
 //!   program starts later does have it, as all that it was started with.
 //!
@@ -98,13 +102,16 @@ const ITSELF: &str = "/proc/self/exe";
 /// Something that a program may take of the person's session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variable {
-    /// `XDG_CURRENT_DESKTOP`, which says whose settings have the system's proxy. It is not taken if the
-    /// program was given a proxy with nothing in it: that is to want none, and those settings may have one.
+    /// `XDG_CURRENT_DESKTOP`, which says whose settings have the system's proxy. An empty one is as none.
+    /// It is not taken if the program was given a proxy with nothing in it: that is to want none, and
+    /// those settings may have one.
     Desktop,
-    /// `DBUS_SESSION_BUS_ADDRESS`, by which the keychain is found. If the session's could start a program,
-    /// it is the address of the bus that was asked.
+    /// `DBUS_SESSION_BUS_ADDRESS`, by which the keychain is found. An empty one is as none. It is the
+    /// address of the bus that was asked if the session says none, or one that is not only of sockets of
+    /// this machine: the others may start a program.
     Bus,
-    /// `XDG_RUNTIME_DIR`. It is the folder that the bus was found in, whatever the session says.
+    /// `XDG_RUNTIME_DIR`. An empty one is as none. It is the folder that the bus was found in, whatever
+    /// the session says.
     Place,
     /// `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, in capitals or not. None is taken if the
     /// program was given one.
@@ -192,6 +199,10 @@ enum Why {
 ///
 /// It is the first thing for a program to do, before it reads its input or starts a thread: neither
 /// would be there afterwards.
+///
+/// If the system refuses to start it again, which it hardly ever does, the standard library leaves
+/// `SIGPIPE` changed ([`CommandExt::exec`](std::os::unix::process::CommandExt::exec)): a program that goes
+/// on is ended by writing to a pipe that nobody reads, instead of getting an error.
 ///
 /// ```no_run
 /// use spelaion_session::{Takes, Variable};
@@ -327,12 +338,24 @@ fn address_of(socket: &Path) -> String {
 
 /// In the same process, so its client still has it. It only returns if it could not.
 fn start_again(lacks: BTreeMap<&'static str, OsString>) -> io::Error {
+    // It would be the loader that starts again, with the program's first argument as the program.
+    if std::fs::read_link(ITSELF).is_ok_and(|file| is_a_loader(&file)) {
+        return io::Error::other("it was started through the system's loader");
+    }
     let mut arguments = std::env::args_os();
     let mut again = Command::new(ITSELF);
     if let Some(called) = arguments.next() {
         again.arg0(called);
     }
     again.args(arguments).envs(lacks).exec()
+}
+
+/// Whether `file` is what loads the programs of the system (`ld-linux-x86-64.so.2`, `ld64.so.1`), by which
+/// some bundles start theirs. That of musl is its whole library: `ld-musl-x86_64.so.1` is a link to it.
+fn is_a_loader(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().as_bytes();
+    let of_loaders: [&[u8]; 4] = [b"ld-", b"ld.so", b"ld64.so", b"libc."];
+    of_loaders.iter().any(|begins| name.starts_with(begins))
 }
 
 /// The system calls a program as the file that it was started by, so one that started again is `exe`, and
@@ -428,12 +451,22 @@ fn asked(bus: Bus) -> Result<Option<Vec<String>>, Why> {
 fn ask(bus: &Bus) -> Result<Option<Vec<String>>, String> {
     let why = |error: dbus::Error| error.message().unwrap_or("no reason").to_owned();
     let is_nobody = |error: &dbus::Error| error.name().is_some_and(|name| NOBODY.contains(&name));
-    let mut channel = match Channel::open_private(&address_of(&bus.socket)) {
+    let channel = match Channel::open_private(&address_of(&bus.socket)) {
         Ok(channel) => channel,
         Err(error) if is_nobody(&error) => return Ok(None),
         Err(error) => return Err(why(error)),
     };
-    channel.register().map_err(why)?;
+    // The library would say it too (`register`), but to one bus at a time in the whole program: one that
+    // says nothing would leave the program with no other, and with no keychain.
+    let hello = Message::new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+    )?;
+    channel
+        .send_with_reply_and_block(hello, LIMIT * 2)
+        .map_err(why)?;
     // Only systemd makes this folder, so inside of Flatpak nobody is waited for.
     let comes = bus.place.join("systemd").is_dir();
     let since = Instant::now();
@@ -470,6 +503,8 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use dbus::strings::ErrorName;
 
@@ -812,6 +847,31 @@ mod tests {
     }
 
     #[test]
+    fn a_loader_is_told_from_a_program() {
+        for file in [
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/lib/ld-linux-aarch64.so.1",
+            "/usr/lib/x86_64-linux-gnu/ld-2.31.so",
+            "/lib/ld-musl-x86_64.so.1",
+            "/usr/bin/ld.so",
+            "/usr/lib/ld64.so.1",
+            "/usr/lib/libc.so",
+            "/usr/lib/libc.musl-x86_64.so.1",
+        ] {
+            assert!(is_a_loader(Path::new(file)), "{file}");
+        }
+        for file in [
+            "/usr/bin/a-program",
+            "/usr/bin/ld",
+            "/opt/ld-a/program",
+            "/usr/bin/gold",
+            "/",
+        ] {
+            assert!(!is_a_loader(Path::new(file)), "{file}");
+        }
+    }
+
+    #[test]
     fn a_program_is_called_as_before_it_started_again() {
         let lost = |now: &str, called: Option<&str>| {
             let name = lost_name(now.as_bytes(), called.map(OsStr::new));
@@ -965,8 +1025,6 @@ mod tests {
             .append1(Variant(vec!["LANG=C".to_owned()]))
     }
 
-    /// One after the other: the library says who it is to one bus at a time in the whole program, so
-    /// the one that says nothing keeps the others waiting.
     #[test]
     fn what_a_bus_answers_is_told_apart_and_none_is_waited_for() {
         let said = heard(false, has_a_language);
@@ -978,10 +1036,14 @@ mod tests {
         // Where there is no systemd, as with OpenRC, it is not an error: if it were, nothing would be
         // sent there. It would be one if the bus tried to start it.
         for name in ["NameHasNoOwner", "ServiceUnknown"] {
-            let since = Instant::now();
-            let said = heard(false, move |call| is_not_here(call, name));
+            let times = Arc::new(AtomicU32::new(0));
+            let asked = Arc::clone(&times);
+            let said = heard(false, move |call| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                is_not_here(call, name)
+            });
             assert!(matches!(said, Ok(None)), "{name}: {said:?}");
-            assert!(since.elapsed() < COMES, "nobody is waited for");
+            assert_eq!(times.load(Ordering::Relaxed), 1, "nobody is waited for");
         }
 
         // The bus begins with the first who uses it, and systemd comes to it a moment later.
@@ -1022,6 +1084,17 @@ mod tests {
         let said = asked(bus);
         assert!(matches!(said, Err(Why::TooLong)), "{said:?}");
         assert!(since.elapsed() < LIMIT * 3, "{:?}", since.elapsed());
+
+        // The program may use another one all the same, as for the keychain. The library lets it say who
+        // it is to one bus at a time.
+        let (_other_place, _, other, listener) = sessions();
+        std::thread::spawn(move || attend(&listener, has_a_language));
+        let (tells, hears) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut channel = Channel::open_private(&address_of(&other.socket)).unwrap();
+            let _ = tells.send(channel.register().is_ok());
+        });
+        assert_eq!(hears.recv_timeout(LIMIT * 5), Ok(true));
     }
 
     /// It is what is left of one that was killed.

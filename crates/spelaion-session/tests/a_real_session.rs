@@ -75,6 +75,7 @@ mod linux {
             ("what was given is kept", keeps_what_was_given),
             ("one that goes by the proxy", goes_by_the_proxy),
             ("one that was deleted", is_deleted),
+            ("one that the loader starts", is_started_by_the_loader),
             ("a systemd that does not answer", is_not_answered),
             ("a bus of somebody else", is_not_theirs),
             ("with sudo", is_somebody_else),
@@ -321,6 +322,23 @@ mod linux {
         assert_eq!(told.has(SSH_AGENT), Some(THEIR_AGENT));
         assert_eq!(told.says("name"), Some("3"), "as the shell started it");
         assert!(!program.exists() && !ran.exists());
+    }
+
+    /// What would start again is the loader, and not the program.
+    fn is_started_by_the_loader(place: &str) {
+        session(place, ALL_OF_IT);
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let files = maps
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(5));
+        let is_loader = |file: &&str| file.rsplit('/').next().unwrap().starts_with("ld-");
+        let mut loader = Command::new(files.into_iter().find(is_loader).unwrap());
+        loader.env_clear().envs(little());
+        let told = tells(loader.arg(std::env::current_exe().unwrap()), BY_THE_AGENT);
+        told.is_the_same();
+        assert!(told.took_these(&little()).is_empty());
+        let problem = told.says("problem").unwrap_or_default();
+        assert!(problem.contains("the system's loader"), "{problem}");
     }
 
     fn is_not_answered(place: &str) {
