@@ -1,7 +1,9 @@
 //! The system's keychain: the Credential Manager on Windows, the login keychain on macOS and
 //! the Secret Service on Linux.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::Secret;
 use crate::keychain_names::KEYCHAIN_SERVICE;
@@ -48,14 +50,34 @@ pub trait Keychain: Send + Sync {
     fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError>;
     /// Writes an entry. Callers go through [`remember`], which reads it back.
     fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError>;
+    /// [`Self::set`] of what [`read_or_move`] takes from an older entry: nobody saves it now, so it
+    /// is not for [`Self::saved_at`].
+    fn set_moved(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
+        self.set(entry, secret)
+    }
     /// Deletes an entry; one that does not exist is not an error. Callers go through [`forget`]
     /// or [`forget_all`], which look for it afterwards.
     fn delete(&self, entry: &str) -> Result<(), KeychainError>;
+    /// [`Self::delete`], unless this program saved `entry` after `asked` ([`Self::saved_at`]):
+    /// whether it was deleted. A keychain whose calls wait for each other looks when its turn
+    /// comes, or what is saved while it waits would be deleted.
+    fn delete_if_older(&self, entry: &str, asked: Instant) -> Result<bool, KeychainError> {
+        if self.saved_at(entry).is_some_and(|at| at > asked) {
+            return Ok(false);
+        }
+        self.delete(entry).map(|()| true)
+    }
     /// How long after `entry` is written or deleted now a [`Self::get`] can still answer as if it
     /// had not been done, or as if it had when it was not: [`remember`] and [`forget`] look again
     /// then. No time at all, unless the system is known for it.
     fn settles_in(&self, _entry: &str) -> Duration {
         Duration::ZERO
+    }
+
+    /// When this program last saved `entry`, if it was a moment ago and the keychain keeps count:
+    /// [`forget`] leaves alone what is saved once it was asked.
+    fn saved_at(&self, _entry: &str) -> Option<Instant> {
+        None
     }
 }
 
@@ -67,11 +89,20 @@ pub fn remember(
     entry: &str,
     secret: &Secret,
 ) -> Result<(), KeychainError> {
+    write(keychain, entry, secret, || keychain.set(entry, secret))
+}
+
+fn write(
+    keychain: &dyn Keychain,
+    entry: &str,
+    secret: &Secret,
+    set: impl FnOnce() -> Result<(), KeychainError>,
+) -> Result<(), KeychainError> {
     if !keychain.available() {
         return Err(KeychainError::Unavailable);
     }
     let settles_in = keychain.settles_in(entry);
-    keychain.set(entry, secret)?;
+    set()?;
     let kept = || matches!(keychain.get(entry), Ok(Some(kept)) if kept == *secret);
     if kept() {
         return Ok(());
@@ -93,6 +124,9 @@ const DELETIONS: usize = 3;
 /// Forgets `entry` and the entries `older` it was named before, the same ones [`read_or_move`]
 /// reads: one left behind would come back on the next read. All are tried even if one fails,
 /// which is an error. With no keychain there is nothing to forget, which is not one.
+///
+/// It blocks while the keychain settles, if any was there: not with a lock held, and for several
+/// entries [`forget_all`], which waits once.
 pub fn forget(keychain: &dyn Keychain, entry: &str, older: &[String]) -> Result<(), KeychainError> {
     let names: Vec<String> = std::iter::once(entry.to_owned())
         .chain(older.iter().cloned())
@@ -109,16 +143,23 @@ pub fn forget(keychain: &dyn Keychain, entry: &str, older: &[String]) -> Result<
 ///
 /// They are looked for afterwards, once the keychain settles ([`Keychain::settles_in`]), which is
 /// waited for once for all of them, as long as the slowest needs: one that is there again is
-/// deleted again, and one that stays is [`KeychainError::NotForgotten`].
+/// deleted again, and one that stays is [`KeychainError::NotForgotten`]. Nothing is waited for if
+/// none was there.
+///
+/// What this program saves in one of them meanwhile stays ([`Keychain::saved_at`]). What another
+/// program does is deleted: it cannot be told from what comes back, which may be an older value
+/// than the one that was there.
 pub fn forget_all(keychain: &dyn Keychain, entries: &[String]) -> Vec<(String, KeychainError)> {
     if !keychain.available() {
         return Vec::new();
     }
+    let asked = Instant::now();
     let mut may_remain = Vec::new();
     let mut left: Vec<&String> = entries.iter().collect();
     for _ in 0..DELETIONS {
-        left.retain(|entry| match keychain.delete(entry) {
-            Ok(()) => true,
+        let settles_in = left.iter().map(|entry| to_wait_for(keychain, entry)).max();
+        left.retain(|entry| match keychain.delete_if_older(entry, asked) {
+            Ok(deleted) => deleted,
             Err(error) => {
                 may_remain.push(((*entry).clone(), error));
                 false
@@ -127,13 +168,12 @@ pub fn forget_all(keychain: &dyn Keychain, entries: &[String]) -> Vec<(String, K
         if left.is_empty() {
             break;
         }
-        let settles_in = left.iter().map(|entry| keychain.settles_in(entry)).max();
         std::thread::sleep(settles_in.unwrap_or_default());
         left.retain(|entry| match keychain.get(entry) {
             Ok(None) => false,
-            Ok(Some(_)) => true,
+            Ok(Some(_)) => keychain.saved_at(entry).is_none_or(|at| at <= asked),
             Err(error) => {
-                may_remain.push(((*entry).clone(), error));
+                may_remain.push(((*entry).clone(), not_checked(entry, error)));
                 false
             }
         });
@@ -146,6 +186,36 @@ pub fn forget_all(keychain: &dyn Keychain, entries: &[String]) -> Vec<(String, K
         (entry.clone(), KeychainError::NotForgotten { entry })
     }));
     may_remain
+}
+
+/// How long to wait after `entry` is deleted now. No time if it is not there: Windows never said so
+/// of one that was, in 54 million reads while other programs used the keychain without a pause. One
+/// that this program just saved is waited for all the same.
+fn to_wait_for(keychain: &dyn Keychain, entry: &str) -> Duration {
+    let settles_in = keychain.settles_in(entry);
+    // It is not read where it makes no difference: macOS may ask the person before it gives one.
+    if settles_in.is_zero()
+        || keychain.saved_at(entry).is_some()
+        || !matches!(keychain.get(entry), Ok(None))
+    {
+        settles_in
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// It was deleted, as far as the keychain says, and `error` is why it is not known.
+fn not_checked(entry: &str, error: KeychainError) -> KeychainError {
+    let why = match error {
+        KeychainError::Failed { message, .. } => message,
+        KeychainError::Unavailable
+        | KeychainError::NotKept { .. }
+        | KeychainError::NotForgotten { .. } => error.to_string(),
+    };
+    KeychainError::Failed {
+        entry: entry.to_owned(),
+        message: format!("it says that it deleted it, but that could not be checked: {why}"),
+    }
 }
 
 /// The secret of `entry`, and the one of `older` it is still under, if it is.
@@ -191,7 +261,10 @@ pub fn read_or_move(
         return Ok(None);
     };
     if let Some(under) = under {
-        match remember(keychain, entry, &secret) {
+        let moved = write(keychain, entry, &secret, || {
+            keychain.set_moved(entry, &secret)
+        });
+        match moved {
             // One that is not deleted is not read again: today's name comes first.
             Ok(()) => {
                 let _ = keychain.delete(under);
@@ -211,7 +284,7 @@ pub fn read_or_move(
 }
 
 /// The system's keychain, in [`KEYCHAIN_SERVICE`]. Its calls block: not on an async runtime's
-/// thread.
+/// thread. On Windows, one that does not answer makes the others of this program wait.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemKeychain;
 
@@ -225,30 +298,53 @@ const SETTLES_IN: Duration = Duration::from_millis(300);
 /// How long after an entry is written its deletion can be undone much later than that, and much
 /// more often: between 4 and 5 s after the write at most, where it was measured, and the rest is
 /// margin.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WRITE_SETTLES_IN: Duration = Duration::from_secs(8);
 
-/// The entries this program wrote lately, and when. Windows knows when each was written, but the
-/// library does not say.
-#[cfg(windows)]
-#[derive(Default)]
-struct Written(std::collections::BTreeMap<String, std::time::Instant>);
+/// How long a write is noted for: more than a [`forget`] that waits as long as it can, every time.
+const NOTED_FOR: Duration = Duration::from_secs(30);
 
-#[cfg(windows)]
+/// The entries this program wrote lately. Windows knows when each was written, but the library
+/// does not say.
+#[derive(Default)]
+struct Written(BTreeMap<String, Write>);
+
+struct Write {
+    /// The last one, even if it failed: it is not known what was written.
+    at: Instant,
+    /// The last one that was done and saved something, not one that moved it.
+    saved: Option<Instant>,
+}
+
 impl Written {
-    fn note(&mut self, entry: &str, now: std::time::Instant) {
+    fn note(&mut self, entry: &str, now: Instant, saved: bool) {
         self.0
-            .retain(|_, at| now.saturating_duration_since(*at) < WRITE_SETTLES_IN);
-        self.0.insert(entry.to_owned(), now);
+            .retain(|_, write| now.saturating_duration_since(write.at) < NOTED_FOR);
+        let saved = if saved {
+            Some(now)
+        } else {
+            self.saved_at(entry)
+        };
+        self.0.insert(entry.to_owned(), Write { at: now, saved });
     }
 
-    fn settles_in(&self, entry: &str, now: std::time::Instant) -> Duration {
+    fn saved_at(&self, entry: &str) -> Option<Instant> {
+        self.0.get(entry)?.saved
+    }
+
+    #[cfg(windows)]
+    fn settles_in(&self, entry: &str, now: Instant) -> Duration {
         let left = self
             .0
             .get(entry)
-            .map(|at| WRITE_SETTLES_IN.saturating_sub(now.saturating_duration_since(*at)));
+            .map(|write| WRITE_SETTLES_IN.saturating_sub(now.saturating_duration_since(write.at)));
         left.unwrap_or_default().max(SETTLES_IN)
     }
+}
+
+fn written() -> MutexGuard<'static, Written> {
+    static WRITTEN: Mutex<Written> = Mutex::new(Written(BTreeMap::new()));
+    WRITTEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One call to Windows' keychain at a time. With two at once, of any two entries and even if one
@@ -256,11 +352,9 @@ impl Written {
 /// it is there again a moment later, for good. Another program's calls do not take this turn, which
 /// is why [`forget`] looks again.
 #[cfg(windows)]
-fn turn() -> std::sync::MutexGuard<'static, Written> {
-    static TURN: std::sync::Mutex<Written> =
-        std::sync::Mutex::new(Written(std::collections::BTreeMap::new()));
-    TURN.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Picks the platform's store. Only a success is kept: a Secret Service started after the app
@@ -296,6 +390,31 @@ fn failed(entry: &str, error: &keyring_core::Error) -> KeychainError {
     }
 }
 
+fn write_in_the_system(entry: &str, secret: &Secret, saves: bool) -> Result<(), KeychainError> {
+    let system = system_entry(entry)?;
+    #[cfg(windows)]
+    let _turn = turn();
+    let set = system.set_password(secret.expose());
+    // Within the turn: who sees what was saved sees when, too.
+    written().note(entry, Instant::now(), saves && set.is_ok());
+    set.map_err(|error| failed(entry, &error))
+}
+
+/// Whether it was deleted: not if it was saved after `asked`, up to when the turn comes.
+fn delete_in_the_system(entry: &str, asked: Option<Instant>) -> Result<bool, KeychainError> {
+    let system = system_entry(entry)?;
+    #[cfg(windows)]
+    let _turn = turn();
+    let saved_at = written().saved_at(entry);
+    if asked.is_some_and(|asked| saved_at.is_some_and(|at| at > asked)) {
+        return Ok(false);
+    }
+    match system.delete_credential() {
+        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(true),
+        Err(error) => Err(failed(entry, &error)),
+    }
+}
+
 impl Keychain for SystemKeychain {
     fn available(&self) -> bool {
         ensure_store().is_ok()
@@ -313,38 +432,34 @@ impl Keychain for SystemKeychain {
     }
 
     fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
-        let system = system_entry(entry)?;
-        #[cfg(windows)]
-        let mut turn = turn();
-        let set = system.set_password(secret.expose());
-        // Even if it failed: it is not known what was written.
-        #[cfg(windows)]
-        turn.note(entry, std::time::Instant::now());
-        set.map_err(|error| failed(entry, &error))
+        write_in_the_system(entry, secret, true)
+    }
+
+    fn set_moved(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
+        write_in_the_system(entry, secret, false)
     }
 
     fn delete(&self, entry: &str) -> Result<(), KeychainError> {
-        let system = system_entry(entry)?;
-        #[cfg(windows)]
-        let _turn = turn();
-        match system.delete_credential() {
-            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(error) => Err(failed(entry, &error)),
-        }
+        delete_in_the_system(entry, None).map(|_| ())
+    }
+
+    fn delete_if_older(&self, entry: &str, asked: Instant) -> Result<bool, KeychainError> {
+        delete_in_the_system(entry, Some(asked))
     }
 
     #[cfg(windows)]
     fn settles_in(&self, entry: &str) -> Duration {
-        turn().settles_in(entry, std::time::Instant::now())
+        written().settles_in(entry, Instant::now())
+    }
+
+    fn saved_at(&self, entry: &str) -> Option<Instant> {
+        written().saved_at(entry)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::time::Instant;
 
     use super::*;
 
@@ -431,6 +546,8 @@ pub(crate) mod tests {
         looked: AtomicBool,
         /// What appears when it is looked for from then on.
         later: Mutex<Vec<(Instant, String, String)>>,
+        /// When each entry was saved here.
+        saved: Mutex<BTreeMap<String, Instant>>,
     }
 
     impl Busy {
@@ -445,6 +562,7 @@ pub(crate) mod tests {
                 rounds: AtomicU32::new(0),
                 looked: AtomicBool::new(true),
                 later: Mutex::default(),
+                saved: Mutex::default(),
             }
         }
 
@@ -484,6 +602,8 @@ pub(crate) mod tests {
         }
         fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
             self.appears(entry, secret.expose());
+            let mut saved = self.saved.lock().unwrap();
+            saved.insert(entry.to_owned(), Instant::now());
             Ok(())
         }
         fn delete(&self, entry: &str) -> Result<(), KeychainError> {
@@ -502,6 +622,92 @@ pub(crate) mod tests {
         fn settles_in(&self, entry: &str) -> Duration {
             Self::SETTLES_IN * if entry == self.lately { 10 } else { 1 }
         }
+        fn saved_at(&self, entry: &str) -> Option<Instant> {
+            self.saved.lock().unwrap().get(entry).copied()
+        }
+    }
+
+    /// A keychain that notes what it is asked, of which some fails or is done by others meanwhile.
+    struct Noting {
+        keychain: Memory,
+        settles_in: Duration,
+        asked: Mutex<Vec<String>>,
+        /// Whether it can be read before something is deleted, and after.
+        reads: (bool, bool),
+        /// What is saved before a look, once it was deleted so many times, and whether this
+        /// program did it.
+        meanwhile: Mutex<Option<(usize, &'static str, bool)>>,
+        saved: Mutex<Option<Instant>>,
+    }
+
+    impl Noting {
+        fn with(entries: &[(&str, &str)], settles_in: Duration) -> Self {
+            Self {
+                keychain: Memory::with(entries),
+                settles_in,
+                asked: Mutex::default(),
+                reads: (true, true),
+                meanwhile: Mutex::default(),
+                saved: Mutex::default(),
+            }
+        }
+
+        fn note(&self, what: &str, entry: &str) {
+            self.asked.lock().unwrap().push(format!("{what} {entry}"));
+        }
+
+        fn deletions(&self) -> usize {
+            let asked = self.asked.lock().unwrap();
+            let deletions = asked.iter().filter(|asked| asked.starts_with("delete"));
+            deletions.count()
+        }
+    }
+
+    impl Keychain for Noting {
+        fn available(&self) -> bool {
+            true
+        }
+        fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError> {
+            let deletions = self.deletions();
+            self.note("get", entry);
+            let saves = |saved: &mut (usize, _, _)| saved.0 == deletions;
+            if let Some((_, value, ours)) = self.meanwhile.lock().unwrap().take_if(saves) {
+                self.keychain.set(entry, &Secret::new(value))?;
+                *self.saved.lock().unwrap() = ours.then(Instant::now);
+            }
+            let reads = if deletions > 0 {
+                self.reads.1
+            } else {
+                self.reads.0
+            };
+            if reads {
+                self.keychain.get(entry)
+            } else {
+                Err(KeychainError::Failed {
+                    entry: entry.to_owned(),
+                    message: "it is locked".into(),
+                })
+            }
+        }
+        fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
+            self.note("set", entry);
+            *self.saved.lock().unwrap() = Some(Instant::now());
+            self.keychain.set(entry, secret)
+        }
+        fn set_moved(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
+            self.note("move", entry);
+            self.keychain.set(entry, secret)
+        }
+        fn delete(&self, entry: &str) -> Result<(), KeychainError> {
+            self.note("delete", entry);
+            self.keychain.delete(entry)
+        }
+        fn settles_in(&self, _entry: &str) -> Duration {
+            self.settles_in
+        }
+        fn saved_at(&self, _entry: &str) -> Option<Instant> {
+            *self.saved.lock().unwrap()
+        }
     }
 
     #[test]
@@ -519,9 +725,119 @@ pub(crate) mod tests {
         for lately in ["a", "b", "c"] {
             let mut keychain = Busy::with(&[("a", "1"), ("b", "2"), ("c", "3")], lately, 1);
             keychain.lately = lately;
+            // What was saved before it was asked to forget it is what it forgets.
+            let saved = keychain.saved.get_mut().unwrap();
+            saved.insert(lately.to_owned(), Instant::now());
             assert_eq!(forget_all(&keychain, &older(&["a", "b", "c"])), []);
             assert!(keychain.names().is_empty(), "{lately} is back");
         }
+    }
+
+    /// Most of what is forgotten was never saved: a server with no password that is deleted, or
+    /// that moves with its folder.
+    #[test]
+    fn what_is_not_there_is_not_waited_for() {
+        let keychain = Noting::with(&[("other", "c")], Duration::from_secs(20));
+        let start = Instant::now();
+        assert_eq!(forget(&keychain, "new", &older(&["old"])), Ok(()));
+        assert!(start.elapsed() < Duration::from_secs(10), "it waited");
+        // Asked all the same: it is told as forgotten.
+        let asked = keychain.asked.lock().unwrap().join(", ");
+        assert!(asked.contains("delete new") && asked.contains("delete old"));
+        assert_eq!(keychain.keychain.names(), ["other"]);
+    }
+
+    /// One this program saved a moment ago, and one whose deletion another program was told of,
+    /// when there is something to wait for.
+    #[test]
+    fn what_cannot_be_seen_yet_is_waited_for() {
+        let keychain = Busy::with(&[], "", 0);
+        keychain.set("new", &Secret::new("hunter2")).unwrap();
+        assert_eq!(forget(&keychain, "new", &[]), Ok(()));
+        assert!(keychain.names().is_empty(), "it was not waited for");
+
+        let keychain = Busy::with(&[("new", "a")], "", 0);
+        keychain.appears("old", "b");
+        assert_eq!(forget(&keychain, "new", &older(&["old"])), Ok(()));
+        assert!(keychain.names().is_empty(), "the older one is back");
+    }
+
+    /// Where nothing settles, a read before the deletion says nothing, and macOS may ask the
+    /// person for it.
+    #[test]
+    fn it_is_read_first_only_where_it_has_to_settle() {
+        for (settles_in, asked) in [
+            (Duration::ZERO, "delete a, get a"),
+            (Duration::from_millis(1), "get a, delete a, get a"),
+        ] {
+            let keychain = Noting::with(&[("a", "1")], settles_in);
+            assert_eq!(forget(&keychain, "a", &[]), Ok(()));
+            assert_eq!(keychain.asked.lock().unwrap().join(", "), asked);
+        }
+    }
+
+    /// What this program saves while it waits is told as saved, so it stays, the same value too:
+    /// a folder that is renamed and renamed back. Another program's cannot be told from what comes
+    /// back, which may be an older value than the one that was deleted.
+    #[test]
+    fn what_is_saved_here_meanwhile_stays() {
+        for value in ["hunter2", "another"] {
+            for (ours, stays) in [(true, Some(value)), (false, None)] {
+                for settles_in in [Duration::ZERO, Duration::from_millis(1)] {
+                    let keychain = Noting::with(&[("a", "hunter2")], settles_in);
+                    *keychain.meanwhile.lock().unwrap() = Some((1, value, ours));
+                    assert_eq!(forget(&keychain, "a", &[]), Ok(()));
+                    let there = keychain.keychain.get("a").unwrap();
+                    assert_eq!(there, stays.map(Secret::new), "{value}, ours: {ours}");
+                }
+            }
+        }
+        // Just before it is deleted, and while it waits for the last time.
+        for deletions in [0, DELETIONS] {
+            let mut keychain = Noting::with(&[("a", "hunter2")], Duration::from_millis(1));
+            keychain.keychain.stays = (deletions > 0).then_some("a");
+            *keychain.meanwhile.lock().unwrap() = Some((deletions, "another", true));
+            assert_eq!(forget(&keychain, "a", &[]), Ok(()), "{deletions}");
+            assert_eq!(keychain.deletions(), deletions);
+            assert_eq!(keychain.keychain.get("a"), Ok(Some(Secret::new("another"))));
+        }
+    }
+
+    /// A read that moves an older entry while it is being forgotten saves nothing new: it is
+    /// forgotten under its new name too.
+    #[test]
+    fn what_is_moved_meanwhile_is_forgotten() {
+        let keychain = Noting::with(&[("old", "hunter2")], Duration::ZERO);
+        let read = read_or_move(&keychain, "new", &older(&["old"])).unwrap();
+        assert_eq!(read, Some(Secret::new("hunter2")));
+        assert_eq!(keychain.keychain.names(), ["new"]);
+        let asked = keychain.asked.lock().unwrap().join(", ");
+        assert!(asked.contains("move new"), "{asked}");
+        assert_eq!(keychain.saved_at("new"), None);
+        remember(&keychain, "new", &Secret::new("hunter2")).unwrap();
+        assert!(keychain.saved_at("new").is_some());
+    }
+
+    /// It is not known whether it is there: neither told as forgotten nor as one that stays.
+    #[test]
+    fn a_deletion_that_cannot_be_checked_is_told_as_it_is() {
+        for settles_in in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut keychain = Noting::with(&[("a", "hunter2")], settles_in);
+            keychain.reads = (true, false);
+            let error = forget(&keychain, "a", &[]).unwrap_err().to_string();
+            assert!(
+                error.contains("could not be checked") && error.contains("it is locked"),
+                "{error}"
+            );
+            assert!(!error.contains("hunter2"));
+        }
+        // One that could not be read before is deleted, and waited for.
+        let mut keychain = Noting::with(&[("a", "hunter2")], Duration::from_millis(50));
+        keychain.reads = (false, true);
+        let start = Instant::now();
+        assert_eq!(forget(&keychain, "a", &[]), Ok(()));
+        assert!(start.elapsed() >= keychain.settles_in, "not waited for");
+        assert!(keychain.keychain.names().is_empty());
     }
 
     /// Only the entry, only for a while, and always as long as any other.
@@ -531,22 +847,91 @@ pub(crate) mod tests {
         let (start, moment) = (Instant::now(), Duration::from_millis(1));
         let mut written = Written::default();
         assert_eq!(written.settles_in("a", start), SETTLES_IN);
-        written.note("a", start);
+        written.note("a", start, true);
         assert_eq!(written.settles_in("b", start), SETTLES_IN);
         assert_eq!(written.settles_in("a", start), WRITE_SETTLES_IN);
         assert_eq!(
             written.settles_in("a", start + moment),
             WRITE_SETTLES_IN - moment
         );
-        // Written again: it counts from then.
-        written.note("a", start + moment);
+        // Written again, or perhaps: it counts from then.
+        written.note("a", start + moment, false);
         assert_eq!(written.settles_in("a", start + moment), WRITE_SETTLES_IN);
         let settled = start + moment + WRITE_SETTLES_IN;
         assert_eq!(written.settles_in("a", settled), SETTLES_IN);
         assert_eq!(written.settles_in("a", settled - moment), SETTLES_IN);
-        // One that settled is not kept for ever.
-        written.note("b", settled);
+    }
+
+    #[test]
+    fn what_this_program_saved_is_noted_for_a_while() {
+        let (start, moment) = (Instant::now(), Duration::from_millis(1));
+        let mut written = Written::default();
+        written.note("a", start, false);
+        assert_eq!(written.saved_at("a"), None, "it was not saved");
+        written.note("a", start + moment, true);
+        assert_eq!(written.saved_at("a"), Some(start + moment));
+        assert_eq!(written.saved_at("b"), None);
+        // One that fails later does not undo it.
+        written.note("a", start + 2 * moment, false);
+        assert_eq!(written.saved_at("a"), Some(start + moment));
+        // As long as the longest `forget`, and not for ever.
+        let longest = WRITE_SETTLES_IN * u32::try_from(DELETIONS).unwrap();
+        written.note("b", start + longest, true);
+        assert_eq!(written.saved_at("a"), Some(start + moment));
+        written.note("b", start + 2 * moment + NOTED_FOR, true);
         assert_eq!(written.0.keys().collect::<Vec<_>>(), ["b"]);
+    }
+
+    /// The system's own notes what it writes, and what it says is what is waited for. With a
+    /// secret so long that the library refuses it before it asks Windows, so nothing is written.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_is_refused_is_noted_too() {
+        let entry = format!("~/spelaion-files-test-{}/refused", std::process::id());
+        assert_eq!(SystemKeychain.settles_in(&entry), SETTLES_IN);
+        let refused = SystemKeychain.set(&entry, &Secret::new("x".repeat(100_000)));
+        assert!(
+            matches!(refused, Err(KeychainError::Failed { .. })),
+            "{refused:?}"
+        );
+        let settles_in = SystemKeychain.settles_in(&entry);
+        assert!(settles_in > WRITE_SETTLES_IN / 2, "{settles_in:?}");
+        assert_eq!(SystemKeychain.saved_at(&entry), None);
+        let other = format!("{entry}-other");
+        assert_eq!(SystemKeychain.settles_in(&other), SETTLES_IN);
+    }
+
+    /// While the deletion waits for its turn, another call saves. Nothing is asked of Windows.
+    #[cfg(windows)]
+    #[test]
+    fn what_is_saved_before_its_turn_comes_is_not_deleted() {
+        let entry = format!("~/spelaion-files-test-{}/its-turn", std::process::id());
+        let asked = Instant::now();
+        let turn = turn();
+        let deletes = {
+            let entry = entry.clone();
+            std::thread::spawn(move || SystemKeychain.delete_if_older(&entry, asked))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        written().note(&entry, Instant::now(), true);
+        drop(turn);
+        assert_eq!(deletes.join().unwrap(), Ok(false));
+    }
+
+    /// Or no secret could be read, saved or deleted until the app is started again.
+    #[cfg(windows)]
+    #[test]
+    fn a_panic_does_not_leave_the_keychain_unusable() {
+        let panicked = std::thread::spawn(|| {
+            let _turn = turn();
+            let _written = written();
+            panic!("on purpose, in a test");
+        })
+        .join();
+        assert!(panicked.is_err());
+        drop(turn());
+        written().note("after a panic", Instant::now(), true);
+        assert!(SystemKeychain.saved_at("after a panic").is_some());
     }
 
     /// Never told as forgotten, whether it can be seen at once or only a moment later.
@@ -813,9 +1198,17 @@ pub(crate) mod tests {
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
         remember(&SystemKeychain, &entry, &secret).unwrap();
         let kept = SystemKeychain.get(&entry);
+        let saved = SystemKeychain.saved_at(&entry);
         forget(&SystemKeychain, &entry, &[]).unwrap();
-        assert_eq!(kept, Ok(Some(secret)));
+        assert_eq!(kept, Ok(Some(secret.clone())));
+        assert!(saved.is_some());
         assert_eq!(SystemKeychain.get(&entry), Ok(None));
+        let moved = format!("{entry}-moved");
+        SystemKeychain.set_moved(&moved, &secret).unwrap();
+        let kept = SystemKeychain.get(&moved);
+        SystemKeychain.delete(&moved).unwrap();
+        assert_eq!(kept, Ok(Some(secret)));
+        assert_eq!(SystemKeychain.saved_at(&moved), None);
         assert_eq!(forget(&SystemKeychain, &entry, &[]), Ok(()));
     }
 }
