@@ -1,27 +1,29 @@
-//! What a program that was started with almost nothing lacks of the person's session.
+//! What a program that was started with almost nothing lacks of the person's session, on Linux.
 //!
 //! A program that runs an agent may give its servers little more than `HOME` and `PATH`: Codex does.
-//! With no `XDG_CURRENT_DESKTOP` nobody knows whose settings to read, so the system's proxy is
-//! "none"; with no address of the bus, the keychain is not found. What the session has is known by
-//! the person's systemd, which was told when it began, and whose bus is in a place that needs no
-//! variable to be found. So the program asks it and starts itself again, in its own place, with
-//! what it lacked: from there on it is as the window, and nothing else has to know.
+//! With no address of the bus the keychain is not found, and with no `SSH_AUTH_SOCK` neither is the SSH
+//! agent; with no `XDG_CURRENT_DESKTOP` nobody knows whose settings to read, so the system's proxy is
+//! "none". What the session has is known by the person's systemd, which was told when it began, and
+//! whose bus is in a place that needs no variable to be found. So the program asks it and starts itself
+//! again, in its own place, with what it lacked: from there on it is as one of the session's, and
+//! nothing else has to know. It has code only on Linux.
 //!
-//! - **Only what is in this file is taken**: the desktop, the bus and the proxy's variables, and
-//!   where the session is, by which what changes in its settings is known. None that says which
-//!   program or library to load is, nor an address of the bus that starts a program.
+//! - **Only what the program says is taken** ([`Takes`]), of the few that there are here
+//!   ([`Variable`]). None says which program or library to load is, nor is an address of the bus that
+//!   starts a program taken.
 //! - **What the program was given goes first**, and the proxy's go together: with one of them given,
 //!   none is taken. A `no_proxy` of the session beside a proxy that was given would send elsewhere.
-//!   One that was given with nothing in it wants no proxy, and the desktop is not taken either.
+//!   One that was given with nothing in it wants no proxy, and the desktop is not taken either. The
+//!   same with the SSH agent: one with nothing in it wants none.
 //! - **It is only asked of the bus of who the program runs as**, and nothing is for root: with
 //!   `sudo`, the session is of somebody else.
-//! - **It never keeps the program from starting.** With neither a desktop nor a proxy in the session
-//!   it goes on as it was started, and so it does with no answer in [`LIMIT`]. But then it is told, if
-//!   there may be a proxy that nobody knows of ([`leaves_a_doubt`]).
+//! - **It never keeps the program from starting.** With nothing to take it goes on as it was started,
+//!   and so it does with no answer in a second. But then it is told ([`NotJoined`]).
 //! - **It ends**: it only starts again with something that it lacked, which it then has. No mark is
 //!   left, which the programs that are started later would have too. So the one that started again
-//!   asks again if there is no proxy, and waits as long once more.
-//! - A proxy can have a password: what is taken is never said, nor is it in the arguments.
+//!   asks again if the session did not have all of it, and waits as long once more.
+//! - A proxy can have a password: what is taken is never said, nor is it in the arguments. What the
+//!   program starts later does have it, as all that it was started with.
 //!
 //! Where there is no systemd nothing is found, and the program goes on as it was started: with no
 //! bus, with one that nobody attends, or with one that does not know of it, as inside of Flatpak.
@@ -46,7 +48,6 @@ use dbus::channel::Channel;
 
 const DESKTOP: &str = "XDG_CURRENT_DESKTOP";
 const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
-/// Its value is the folder that the bus was found in, whatever the session says.
 const PLACE: &str = "XDG_RUNTIME_DIR";
 const PROXY: [&str; 8] = [
     "no_proxy",
@@ -58,6 +59,7 @@ const PROXY: [&str; 8] = [
     "all_proxy",
     "ALL_PROXY",
 ];
+const SSH_AGENT: &str = "SSH_AUTH_SOCK";
 
 /// The ones of the proxy that say one, for some servers or for all.
 const SAYS_ONE: [&str; 6] = [
@@ -80,10 +82,86 @@ const NOBODY: [&str; 3] = [
 /// All that the session has to be asked in. It answers in some milliseconds.
 const LIMIT: Duration = Duration::from_secs(1);
 
-/// Why a session that is there was not joined, so that it may have a proxy that is not known. None
-/// says what the session has.
+/// Something that a program may take of the person's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variable {
+    /// `XDG_CURRENT_DESKTOP`, which says whose settings have the system's proxy. It is not taken if the
+    /// program was given a proxy with nothing in it: that is to want none, and those settings may have one.
+    Desktop,
+    /// `DBUS_SESSION_BUS_ADDRESS`, by which the keychain is found. If the session's could start a program,
+    /// it is the address of the bus that was asked.
+    Bus,
+    /// `XDG_RUNTIME_DIR`. It is the folder that the bus was found in, whatever the session says.
+    Place,
+    /// `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, in capitals or not. None is taken if the
+    /// program was given one.
+    Proxy,
+    /// `SSH_AUTH_SOCK`, by which the SSH agent is found. One that was given with nothing in it was given
+    /// too: it is how to go without an agent.
+    SshAgent,
+}
+
+impl Variable {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Desktop => &[DESKTOP],
+            Self::Bus => &[BUS],
+            Self::Place => &[PLACE],
+            Self::Proxy => &PROXY,
+            Self::SshAgent => &[SSH_AGENT],
+        }
+    }
+}
+
+/// All that a program takes of the person's session, if it lacks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Takes {
+    these: Vec<Variable>,
+    /// `None`: of any session.
+    only_with: Option<Vec<Variable>>,
+}
+
+impl Takes {
+    pub fn these(these: impl Into<Vec<Variable>>) -> Self {
+        Self {
+            these: these.into(),
+            only_with: None,
+        }
+    }
+
+    /// Nothing is taken of a session that has none of `some`. It is for a program that wants the rest
+    /// only to go by them: every session has a bus, and where nobody is in a desktop there may be nothing
+    /// to ask through it.
+    pub fn only_with_one_of(self, some: impl Into<Vec<Variable>>) -> Self {
+        Self {
+            only_with: Some(some.into()),
+            ..self
+        }
+    }
+}
+
+/// A session that is there was not joined, so the program goes on with only what it was given. It says
+/// why, and nothing of what the session has.
 #[derive(Debug, thiserror::Error)]
-pub enum NotJoined {
+#[error("{why}")]
+pub struct NotJoined {
+    why: Why,
+    may_hide_a_proxy: bool,
+}
+
+impl NotJoined {
+    /// Whether the session may have a proxy that the program looks for and does not know of. What it
+    /// sends would then go directly, and nobody would know.
+    ///
+    /// It is not so for who was given the desktop and the bus, as in a terminal, when the session does
+    /// not answer: they are inside of it, and were given the proxy that it has.
+    pub fn may_hide_a_proxy(&self) -> bool {
+        self.may_hide_a_proxy
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Why {
     #[error(
         "the person's session is not asked what it has: its folder or its bus is not only theirs"
     )]
@@ -96,75 +174,97 @@ pub enum NotJoined {
     NotStarted(io::Error),
 }
 
-/// Starts the program again with what it lacks of the person's session, and then does not return.
-/// It does when there is nothing to take. It is the first thing for a program to do, before it reads
-/// its input or starts a thread: neither would be there afterwards.
-pub fn join() -> Result<(), NotJoined> {
+/// Starts the program again with what it `takes` of the person's session and lacks, and then does not
+/// return. It does when there is nothing to take.
+///
+/// It is the first thing for a program to do, before it reads its input or starts a thread: neither
+/// would be there afterwards.
+///
+/// ```no_run
+/// use spelaion_session::{Takes, Variable};
+///
+/// let takes = Takes::these([Variable::Bus, Variable::SshAgent]);
+/// if let Err(problem) = spelaion_session::join(&takes) {
+///     eprintln!("{problem}");
+/// }
+/// ```
+pub fn join(takes: &Takes) -> Result<(), NotJoined> {
     let given = |name: &str| std::env::var_os(name);
-    let problem = match to_take(&given) {
+    let why = match to_take(takes, &given) {
         Ok(lacks) if lacks.is_empty() => return Ok(()),
-        Ok(lacks) => NotJoined::NotStarted(start_again(lacks)),
-        Err(problem) => problem,
+        Ok(lacks) => Why::NotStarted(start_again(lacks)),
+        Err(why) => why,
     };
-    if leaves_a_doubt(&given, &problem) {
-        Err(problem)
-    } else {
-        Ok(())
-    }
+    Err(NotJoined {
+        may_hide_a_proxy: may_hide_a_proxy(takes, &given, &why),
+        why,
+    })
 }
 
 /// What to take of the person's session, for a program that was `given` some.
 fn to_take(
+    takes: &Takes,
     given: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<BTreeMap<&'static str, OsString>, NotJoined> {
-    if wanted(given).is_empty() {
+) -> Result<BTreeMap<&'static str, OsString>, Why> {
+    if wanted(takes, given).is_empty() {
         return Ok(BTreeMap::new());
     }
     let Some(bus) = own_bus()? else {
         return Ok(BTreeMap::new());
     };
     let session = asked(bus.socket.clone())?;
-    Ok(session.map_or_else(BTreeMap::new, |session| lacking(given, &session, &bus)))
+    Ok(session.map_or_else(BTreeMap::new, |session| {
+        lacking(takes, given, &session, &bus)
+    }))
 }
 
-/// Whether, with this `problem`, a program that was `given` some may go directly where the session has
-/// a proxy, and nobody would know.
-fn leaves_a_doubt(given: &dyn Fn(&str) -> Option<OsString>, problem: &NotJoined) -> bool {
-    let wants = wanted(given);
+/// Whether, because of `why`, a program that was `given` some may go directly where the session has a
+/// proxy, and nobody would know.
+fn may_hide_a_proxy(takes: &Takes, given: &dyn Fn(&str) -> Option<OsString>, why: &Why) -> bool {
+    let wants = wanted(takes, given);
     let may_have_one = wants
         .iter()
         .any(|name| *name == DESKTOP || PROXY.contains(name));
     // Who gives both is inside of the session, as a terminal is, and gives the proxy that it has. That
     // systemd is slow is no reason to stop what they have always sent.
-    let is_from_inside = !wants.contains(&DESKTOP) && !wants.contains(&BUS);
-    match problem {
-        NotJoined::TooLong | NotJoined::NotSaid(_) => may_have_one && !is_from_inside,
-        NotJoined::NotOwn | NotJoined::NotStarted(_) => may_have_one,
+    let is_from_inside = says(given, DESKTOP) && says(given, BUS);
+    match why {
+        Why::TooLong | Why::NotSaid(_) => may_have_one && !is_from_inside,
+        Why::NotOwn | Why::NotStarted(_) => may_have_one,
     }
 }
 
-/// What a program that was `given` some may have to take.
-fn wanted(given: &dyn Fn(&str) -> Option<OsString>) -> Vec<&'static str> {
-    // An empty one is as none.
-    let says = |name: &str| given(name).is_some_and(|value| !value.is_empty());
-    // Of these an empty one was given too: who says `https_proxy=` wants none. The desktop's would be
-    // one, so it is not looked for. An empty `no_proxy` says nothing of that.
+/// Whether a program that was `given` some has one with something in it.
+fn says(given: &dyn Fn(&str) -> Option<OsString>, name: &str) -> bool {
+    given(name).is_some_and(|value| !value.is_empty())
+}
+
+/// The names of what a program that was `given` some may have to take.
+fn wanted(takes: &Takes, given: &dyn Fn(&str) -> Option<OsString>) -> Vec<&'static str> {
+    let was_given = |name: &&str| given(name).is_some();
+    // Who says `https_proxy=` wants none. An empty `no_proxy` says nothing of that.
     let is_blank = |value: OsString| value.to_string_lossy().trim().is_empty();
-    let wants_none = SAYS_ONE
+    let wants_no_proxy = SAYS_ONE
         .iter()
         .any(|name| given(name).is_some_and(is_blank));
-    let has_a_proxy = PROXY.iter().any(|name| given(name).is_some());
-    let proxy = PROXY.into_iter().filter(|_| !has_a_proxy);
-    let others = [DESKTOP, BUS, PLACE].into_iter();
-    others
-        .filter(|name| !says(name) && !(*name == DESKTOP && wants_none))
-        .chain(proxy)
+    let is_wanted = |variable: &Variable| match variable {
+        // An empty one is as none.
+        Variable::Desktop => !says(given, DESKTOP) && !wants_no_proxy,
+        Variable::Bus | Variable::Place => !variable.names().iter().any(|name| says(given, name)),
+        // Of these an empty one was given too.
+        Variable::Proxy | Variable::SshAgent => !variable.names().iter().any(was_given),
+    };
+    let wanted = takes.these.iter().filter(|variable| is_wanted(variable));
+    wanted
+        .flat_map(|variable| variable.names())
+        .copied()
         .collect()
 }
 
 /// What to take of `session`, whose lines are `NAME=value` and which has `bus`, for a program that was
 /// `given` some. All of it is something that was not given, and says something.
 fn lacking(
+    takes: &Takes,
     given: &dyn Fn(&str) -> Option<OsString>,
     session: &[String],
     bus: &Bus,
@@ -172,12 +272,13 @@ fn lacking(
     let lines = session.iter().filter_map(|line| line.split_once('='));
     let mut said: BTreeMap<&str, &str> = lines.collect();
     said.retain(|_, value| !value.is_empty());
-    // With neither, nobody is in a desktop and there is nothing to go by. A server of a company's may
-    // have the proxy alone, for whoever comes in.
-    if !said.contains_key(DESKTOP) && !PROXY.iter().any(|name| said.contains_key(name)) {
+    let has = |variable: &Variable| variable.names().iter().any(|name| said.contains_key(name));
+    if let Some(some) = &takes.only_with
+        && !some.iter().any(has)
+    {
         return BTreeMap::new();
     }
-    let taken = wanted(given).into_iter().filter_map(|name| {
+    let taken = wanted(takes, given).into_iter().filter_map(|name| {
         let value: OsString = match name {
             PLACE => bus.place.clone().into(),
             BUS => address(said.get(name).copied(), &bus.socket).into(),
@@ -232,7 +333,7 @@ struct Bus {
 }
 
 /// The bus of the person that this program runs as, which root has none of.
-fn own_bus() -> Result<Option<Bus>, NotJoined> {
+fn own_bus() -> Result<Option<Bus>, Why> {
     // Its owner is who the program runs as. It is root's in one that runs as another than who
     // started it.
     match std::fs::metadata("/proc/self") {
@@ -242,7 +343,7 @@ fn own_bus() -> Result<Option<Bus>, NotJoined> {
 }
 
 /// The bus of `user` in `sessions`, if there is one. It is an error if somebody else can have put it.
-fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, NotJoined> {
+fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, Why> {
     let place = sessions.join(user.to_string());
     // Where a link goes is not looked at for the folder: it is none. It is for the bus, because in a
     // folder like this one only they can have put it: inside of Flatpak it is a link. What is asked
@@ -265,22 +366,22 @@ fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, NotJoined> {
     if is_theirs {
         Ok(Some(Bus { place, socket }))
     } else {
-        Err(NotJoined::NotOwn)
+        Err(Why::NotOwn)
     }
 }
 
 /// What the session of the bus of `socket` has, as `NAME=value`. `None`: there is no systemd to ask.
-fn asked(socket: PathBuf) -> Result<Option<Vec<String>>, NotJoined> {
+fn asked(socket: PathBuf) -> Result<Option<Vec<String>>, Why> {
     let (tells, hears) = mpsc::channel();
     // The library has no limit for a bus that takes the connection and says nothing.
     let asks = std::thread::Builder::new().spawn(move || {
         // Nobody waits for it any more if it fails.
         let _ = tells.send(ask(&socket));
     });
-    asks.map_err(|error| NotJoined::NotSaid(error.to_string()))?;
+    asks.map_err(|error| Why::NotSaid(error.to_string()))?;
     match hears.recv_timeout(LIMIT) {
-        Ok(said) => said.map_err(NotJoined::NotSaid),
-        Err(_) => Err(NotJoined::TooLong),
+        Ok(said) => said.map_err(Why::NotSaid),
+        Err(_) => Err(Why::TooLong),
     }
 }
 
@@ -325,7 +426,7 @@ mod tests {
 
     use super::*;
 
-    const SESSION: [&str; 7] = [
+    const SESSION: [&str; 8] = [
         "XDG_CURRENT_DESKTOP=KDE",
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-a,guid=1;unix:abstract=/tmp/b",
         "https_proxy=http://ana:hunter2@proxy.test:3128/?a=b",
@@ -333,6 +434,7 @@ mod tests {
         "LANG=es_ES.UTF-8",
         "HOME=/home/of-the-session",
         "XDG_RUNTIME_DIR=/of-the-session",
+        "SSH_AUTH_SOCK=/run/user/1000/gcr/ssh",
     ];
 
     type Variables<'a> = &'a [(&'a str, &'a str)];
@@ -344,14 +446,29 @@ mod tests {
         }
     }
 
+    /// The list of a program that goes by the system's proxy, and only looks for the session because of it.
+    fn by_the_proxy() -> Takes {
+        use Variable::{Bus, Desktop, Place, Proxy};
+        Takes::these([Desktop, Bus, Place, Proxy]).only_with_one_of([Desktop, Proxy])
+    }
+
+    /// The one of a program that reads the keychain, and asks the SSH agent.
+    fn by_the_agent() -> Takes {
+        Takes::these([Variable::Bus, Variable::SshAgent])
+    }
+
     /// What a program that was `given` some takes of a session that has `session`.
-    fn takes(given: &[(&str, &str)], session: &[&str]) -> Vec<(&'static str, OsString)> {
+    fn takes(given: Variables, session: &[&str]) -> Vec<(&'static str, OsString)> {
+        takes_of(&by_the_proxy(), given, session)
+    }
+
+    fn takes_of(list: &Takes, given: Variables, session: &[&str]) -> Vec<(&'static str, OsString)> {
         let session: Vec<_> = session.iter().map(|&line| line.to_owned()).collect();
         let bus = Bus {
             place: "/run/user/1000".into(),
             socket: "/run/user/1000/bus".into(),
         };
-        let taken = lacking(&of(given), &session, &bus);
+        let taken = lacking(list, &of(given), &session, &bus);
         taken.into_iter().collect()
     }
 
@@ -377,6 +494,44 @@ mod tests {
             taken,
             expected.map(|(name, value)| (name, OsString::from(value)))
         );
+    }
+
+    #[test]
+    fn only_what_the_program_says_is_taken() {
+        use Variable::{Bus, Desktop, Place, Proxy, SshAgent};
+        let each: [(Variable, &[&str]); 5] = [
+            (Desktop, &[DESKTOP]),
+            (Bus, &[BUS]),
+            (Place, &[PLACE]),
+            (Proxy, &["NO_PROXY", "https_proxy"]),
+            (SshAgent, &[SSH_AGENT]),
+        ];
+        for (variable, expected) in each {
+            let taken = takes_of(&Takes::these([variable]), &[], &SESSION);
+            assert_eq!(names(&taken), expected);
+        }
+        assert_eq!(takes_of(&by_the_agent(), &[], &SESSION).len(), 2);
+
+        // With nothing in the list, nobody is asked.
+        assert!(wanted(&Takes::these([]), &of(&[])).is_empty());
+        assert!(takes_of(&Takes::these([]), &[], &SESSION).is_empty());
+    }
+
+    /// Who gives an empty one wants none, as `ssh` understands it.
+    #[test]
+    fn the_ssh_agent_is_taken_if_none_was_given() {
+        let agent = |given, session| {
+            let taken = takes_of(&by_the_agent(), given, session);
+            taken.into_iter().find(|(name, _)| *name == SSH_AGENT)
+        };
+        let theirs = (SSH_AGENT, OsString::from("/run/user/1000/gcr/ssh"));
+        assert_eq!(agent(&[], &SESSION), Some(theirs));
+        for given in ["/another", "", " "] {
+            assert_eq!(agent(&[(SSH_AGENT, given)], &SESSION), None, "{given:?}");
+        }
+        for session in [&[][..], &["SSH_AUTH_SOCK="], &["SSH_AGENT_PID=1"]] {
+            assert_eq!(agent(&[], session), None, "{session:?}");
+        }
     }
 
     #[test]
@@ -407,10 +562,12 @@ mod tests {
             ("XDG_CURRENT_DESKTOP", "GNOME"),
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
         ];
-        assert_eq!(
-            takes(&[], &session),
-            expected.map(|(name, value)| (name, OsString::from(value)))
-        );
+        let expected = expected.map(|(name, value)| (name, OsString::from(value)));
+        assert_eq!(takes(&[], &session), expected);
+        // Nor by a program that takes all that there is.
+        use Variable::{Bus, Desktop, Place, Proxy, SshAgent};
+        let all = Takes::these([Desktop, Bus, Place, Proxy, SshAgent]);
+        assert_eq!(takes_of(&all, &[], &session), expected);
     }
 
     #[test]
@@ -477,6 +634,19 @@ mod tests {
         assert_eq!(takes(&[("XDG_CURRENT_DESKTOP", "")], &SESSION).len(), 5);
     }
 
+    /// The keychain is found with the bus alone, whoever is in the session.
+    #[test]
+    fn a_program_that_does_not_go_by_them_takes_the_rest_all_the_same() {
+        let bare = ["LANG=C"];
+        assert_eq!(names(&takes_of(&by_the_agent(), &[], &bare)), [BUS]);
+        let with_none = by_the_agent().only_with_one_of([]);
+        assert!(takes_of(&with_none, &[], &SESSION).is_empty());
+        let with_the_agent = by_the_agent().only_with_one_of([Variable::SshAgent]);
+        assert!(takes_of(&with_the_agent, &[], &bare).is_empty());
+        let both = [BUS, SSH_AGENT];
+        assert_eq!(names(&takes_of(&with_the_agent, &[], &SESSION)), both);
+    }
+
     /// One that has the desktop alone lacks the rest, and nobody else would say it.
     #[test]
     fn each_thing_that_is_lacking_is_taken_whatever_else_was_given() {
@@ -502,21 +672,24 @@ mod tests {
             "XDG_RUNTIME_DIR=",
             "https_proxy=",
         ];
-        let given: [Variables; 3] = [
+        let given: [Variables; 4] = [
             &[],
             &[("XDG_CURRENT_DESKTOP", "KDE"), ("NO_PROXY", "")],
             &[("https_proxy", "")],
+            &[("SSH_AUTH_SOCK", "")],
         ];
         for session in [&SESSION[..], &SESSION[..1], &SESSION[1..], &with_empty_ones] {
-            for given in given {
-                let first = takes(given, session);
-                assert!(!first.is_empty());
-                assert!(first.iter().all(|(_, value)| !value.is_empty()));
-                let has = first
-                    .iter()
-                    .map(|(name, value)| (*name, value.to_str().unwrap()));
-                let has: Vec<_> = has.chain(given.iter().copied()).collect();
-                assert!(takes(&has, session).is_empty(), "{has:?}");
+            for list in [by_the_proxy(), by_the_agent()] {
+                for given in given {
+                    let first = takes_of(&list, given, session);
+                    assert!(!first.is_empty());
+                    assert!(first.iter().all(|(_, value)| !value.is_empty()));
+                    let has = first
+                        .iter()
+                        .map(|(name, value)| (*name, value.to_str().unwrap()));
+                    let has: Vec<_> = has.chain(given.iter().copied()).collect();
+                    assert!(takes_of(&list, &has, session).is_empty(), "{has:?}");
+                }
             }
         }
     }
@@ -544,13 +717,17 @@ mod tests {
             (&[("NO_PROXY", ""), desktop], false, false),
         ];
         for (given, unanswered, others) in all {
-            let doubts = |problem| leaves_a_doubt(&of(given), &problem);
-            assert_eq!(doubts(NotJoined::TooLong), unanswered, "{given:?}");
-            let not_said = NotJoined::NotSaid(String::new());
-            assert_eq!(doubts(not_said), unanswered, "{given:?}");
-            assert_eq!(doubts(NotJoined::NotOwn), others, "{given:?}");
-            let not_started = NotJoined::NotStarted(io::ErrorKind::NotFound.into());
-            assert_eq!(doubts(not_started), others, "{given:?}");
+            let hides = |why| may_hide_a_proxy(&by_the_proxy(), &of(given), &why);
+            assert_eq!(hides(Why::TooLong), unanswered, "{given:?}");
+            let not_said = Why::NotSaid(String::new());
+            assert_eq!(hides(not_said), unanswered, "{given:?}");
+            assert_eq!(hides(Why::NotOwn), others, "{given:?}");
+            let not_started = Why::NotStarted(io::ErrorKind::NotFound.into());
+            assert_eq!(hides(not_started), others, "{given:?}");
+            // Who does not look for one is told why, and has nothing to doubt.
+            for why in [Why::TooLong, Why::NotOwn] {
+                assert!(!may_hide_a_proxy(&by_the_agent(), &of(given), &why));
+            }
         }
     }
 
@@ -590,7 +767,7 @@ mod tests {
             matches!(found(user), Ok(Some(found)) if found == expected)
         };
         let is_theirs = || is_theirs_at(&bus);
-        let is_refused = |user| matches!(found(user), Err(NotJoined::NotOwn));
+        let is_refused = |user| matches!(found(user), Err(Why::NotOwn));
         assert!(is_theirs());
 
         // One of somebody else, in the place of theirs: with `sudo`, or left there.
@@ -670,7 +847,7 @@ mod tests {
     /// What is heard from a bus that answers so.
     fn heard(
         answer: impl Fn(&Message) -> Message + Send + 'static,
-    ) -> Result<Option<Vec<String>>, NotJoined> {
+    ) -> Result<Option<Vec<String>>, Why> {
         let (_place, _, bus, listener) = sessions();
         let attends = std::thread::spawn(move || attend(&listener, answer));
         let said = asked(bus);
@@ -705,20 +882,20 @@ mod tests {
             let name = ErrorName::new("org.freedesktop.DBus.Error.AccessDenied").unwrap();
             call.error(&name, c"no")
         });
-        assert!(matches!(said, Err(NotJoined::NotSaid(_))), "{said:?}");
+        assert!(matches!(said, Err(Why::NotSaid(_))), "{said:?}");
 
         // It takes the connection and goes away.
         let (_place, _, bus, listener) = sessions();
         let goes = std::thread::spawn(move || drop(listener.accept()));
         let said = asked(bus);
-        assert!(matches!(said, Err(NotJoined::NotSaid(_))), "{said:?}");
+        assert!(matches!(said, Err(Why::NotSaid(_))), "{said:?}");
         goes.join().unwrap();
 
         // It takes the connection, and nobody answers.
         let (_place, _, bus, _listener) = sessions();
         let since = Instant::now();
         let said = asked(bus);
-        assert!(matches!(said, Err(NotJoined::TooLong)), "{said:?}");
+        assert!(matches!(said, Err(Why::TooLong)), "{said:?}");
         assert!(since.elapsed() < LIMIT * 3, "{:?}", since.elapsed());
     }
 
