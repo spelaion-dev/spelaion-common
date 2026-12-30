@@ -1,6 +1,8 @@
 //! The system's keychain: the Credential Manager on Windows, the login keychain on macOS and
 //! the Secret Service on Linux.
 
+use std::time::Duration;
+
 use crate::Secret;
 use crate::keychain_names::KEYCHAIN_SERVICE;
 
@@ -26,6 +28,14 @@ pub enum KeychainError {
          exists and is unlocked) and try again"
     )]
     NotKept { entry: String },
+
+    /// It said that an entry was deleted and has it afterwards: nothing is reported as forgotten
+    /// that was not.
+    #[error(
+        "the system keychain said that it deleted {entry} but still has it: try again, and check \
+         the keychain if it goes on"
+    )]
+    NotForgotten { entry: String },
 }
 
 /// A keychain: the system's ([`SystemKeychain`]), or a test's. Entries are named as
@@ -38,8 +48,15 @@ pub trait Keychain: Send + Sync {
     fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError>;
     /// Writes an entry. Callers go through [`remember`], which reads it back.
     fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError>;
-    /// Deletes an entry; one that does not exist is not an error.
+    /// Deletes an entry; one that does not exist is not an error. Callers go through [`forget`]
+    /// or [`forget_all`], which look for it afterwards.
     fn delete(&self, entry: &str) -> Result<(), KeychainError>;
+    /// How long after `entry` is written or deleted now a [`Self::get`] can still answer as if it
+    /// had not been done, or as if it had when it was not: [`remember`] and [`forget`] look again
+    /// then. No time at all, unless the system is known for it.
+    fn settles_in(&self, _entry: &str) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Writes `secret` in `entry` and reads it back: a keychain that answers a write with success
@@ -53,26 +70,82 @@ pub fn remember(
     if !keychain.available() {
         return Err(KeychainError::Unavailable);
     }
+    let settles_in = keychain.settles_in(entry);
     keychain.set(entry, secret)?;
-    match keychain.get(entry) {
-        Ok(Some(kept)) if kept == *secret => Ok(()),
-        Ok(Some(_) | None) | Err(_) => Err(KeychainError::NotKept {
-            entry: entry.to_owned(),
-        }),
+    let kept = || matches!(keychain.get(entry), Ok(Some(kept)) if kept == *secret);
+    if kept() {
+        return Ok(());
     }
+    if !settles_in.is_zero() {
+        std::thread::sleep(settles_in);
+        if kept() {
+            return Ok(());
+        }
+    }
+    Err(KeychainError::NotKept {
+        entry: entry.to_owned(),
+    })
 }
+
+/// How many times an entry that comes back is deleted.
+const DELETIONS: usize = 3;
 
 /// Forgets `entry` and the entries `older` it was named before, the same ones [`read_or_move`]
 /// reads: one left behind would come back on the next read. All are tried even if one fails,
 /// which is an error. With no keychain there is nothing to forget, which is not one.
 pub fn forget(keychain: &dyn Keychain, entry: &str, older: &[String]) -> Result<(), KeychainError> {
-    if !keychain.available() {
-        return Ok(());
+    let names: Vec<String> = std::iter::once(entry.to_owned())
+        .chain(older.iter().cloned())
+        .collect();
+    match forget_all(keychain, &names).into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
     }
-    older
-        .iter()
-        .map(|older| keychain.delete(older))
-        .fold(keychain.delete(entry), Result::and)
+}
+
+/// Forgets every one of `entries`, whatever happens with the others, and gives those that may
+/// still be there, each with why. Every deletion a person is told of goes through here or through
+/// [`forget`].
+///
+/// They are looked for afterwards, once the keychain settles ([`Keychain::settles_in`]), which is
+/// waited for once for all of them, as long as the slowest needs: one that is there again is
+/// deleted again, and one that stays is [`KeychainError::NotForgotten`].
+pub fn forget_all(keychain: &dyn Keychain, entries: &[String]) -> Vec<(String, KeychainError)> {
+    if !keychain.available() {
+        return Vec::new();
+    }
+    let mut may_remain = Vec::new();
+    let mut left: Vec<&String> = entries.iter().collect();
+    for _ in 0..DELETIONS {
+        left.retain(|entry| match keychain.delete(entry) {
+            Ok(()) => true,
+            Err(error) => {
+                may_remain.push(((*entry).clone(), error));
+                false
+            }
+        });
+        if left.is_empty() {
+            break;
+        }
+        let settles_in = left.iter().map(|entry| keychain.settles_in(entry)).max();
+        std::thread::sleep(settles_in.unwrap_or_default());
+        left.retain(|entry| match keychain.get(entry) {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            Err(error) => {
+                may_remain.push(((*entry).clone(), error));
+                false
+            }
+        });
+        if left.is_empty() {
+            break;
+        }
+    }
+    may_remain.extend(left.into_iter().map(|entry| {
+        let entry = entry.clone();
+        (entry.clone(), KeychainError::NotForgotten { entry })
+    }));
+    may_remain
 }
 
 /// The secret of `entry`, and the one of `older` it is still under, if it is.
@@ -125,9 +198,13 @@ pub fn read_or_move(
             }
             // What was kept in its place would be read before the good one the next time.
             Err(KeychainError::NotKept { .. }) => {
-                let _ = keychain.delete(entry);
+                let _ = forget(keychain, entry, &[]);
             }
-            Err(KeychainError::Unavailable | KeychainError::Failed { .. }) => {}
+            Err(
+                KeychainError::Unavailable
+                | KeychainError::Failed { .. }
+                | KeychainError::NotForgotten { .. },
+            ) => {}
         }
     }
     Ok(Some(secret))
@@ -137,6 +214,54 @@ pub fn read_or_move(
 /// thread.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemKeychain;
+
+/// How long Windows takes to give back an entry that it said it had deleted, or to give one that
+/// it said it had written, while another program uses it. Measured on Windows Server 2022 and 2025
+/// and on Windows 11, with one that did not stop: always in less than 50 ms, but for an entry
+/// written lately ([`WRITE_SETTLES_IN`]).
+#[cfg(windows)]
+const SETTLES_IN: Duration = Duration::from_millis(300);
+
+/// How long after an entry is written its deletion can be undone much later than that, and much
+/// more often: between 4 and 5 s after the write at most, where it was measured, and the rest is
+/// margin.
+#[cfg(windows)]
+const WRITE_SETTLES_IN: Duration = Duration::from_secs(8);
+
+/// The entries this program wrote lately, and when. Windows knows when each was written, but the
+/// library does not say.
+#[cfg(windows)]
+#[derive(Default)]
+struct Written(std::collections::BTreeMap<String, std::time::Instant>);
+
+#[cfg(windows)]
+impl Written {
+    fn note(&mut self, entry: &str, now: std::time::Instant) {
+        self.0
+            .retain(|_, at| now.saturating_duration_since(*at) < WRITE_SETTLES_IN);
+        self.0.insert(entry.to_owned(), now);
+    }
+
+    fn settles_in(&self, entry: &str, now: std::time::Instant) -> Duration {
+        let left = self
+            .0
+            .get(entry)
+            .map(|at| WRITE_SETTLES_IN.saturating_sub(now.saturating_duration_since(*at)));
+        left.unwrap_or_default().max(SETTLES_IN)
+    }
+}
+
+/// One call to Windows' keychain at a time. With two at once, of any two entries and even if one
+/// of them only reads, now and then a deletion that is answered as done leaves the entry in place:
+/// it is there again a moment later, for good. Another program's calls do not take this turn, which
+/// is why [`forget`] looks again.
+#[cfg(windows)]
+fn turn() -> std::sync::MutexGuard<'static, Written> {
+    static TURN: std::sync::Mutex<Written> =
+        std::sync::Mutex::new(Written(std::collections::BTreeMap::new()));
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Picks the platform's store. Only a success is kept: a Secret Service started after the app
 /// (or unlocked later) is found on the next use, without restarting.
@@ -177,7 +302,10 @@ impl Keychain for SystemKeychain {
     }
 
     fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError> {
-        match system_entry(entry)?.get_password() {
+        let system = system_entry(entry)?;
+        #[cfg(windows)]
+        let _turn = turn();
+        match system.get_password() {
             Ok(value) => Ok(Some(Secret::new(value))),
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(error) => Err(failed(entry, &error)),
@@ -185,16 +313,29 @@ impl Keychain for SystemKeychain {
     }
 
     fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
-        system_entry(entry)?
-            .set_password(secret.expose())
-            .map_err(|error| failed(entry, &error))
+        let system = system_entry(entry)?;
+        #[cfg(windows)]
+        let mut turn = turn();
+        let set = system.set_password(secret.expose());
+        // Even if it failed: it is not known what was written.
+        #[cfg(windows)]
+        turn.note(entry, std::time::Instant::now());
+        set.map_err(|error| failed(entry, &error))
     }
 
     fn delete(&self, entry: &str) -> Result<(), KeychainError> {
-        match system_entry(entry)?.delete_credential() {
+        let system = system_entry(entry)?;
+        #[cfg(windows)]
+        let _turn = turn();
+        match system.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(error) => Err(failed(entry, &error)),
         }
+    }
+
+    #[cfg(windows)]
+    fn settles_in(&self, entry: &str) -> Duration {
+        turn().settles_in(entry, std::time::Instant::now())
     }
 }
 
@@ -202,6 +343,8 @@ impl Keychain for SystemKeychain {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::Instant;
 
     use super::*;
 
@@ -214,6 +357,8 @@ pub(crate) mod tests {
         pub alters: Option<&'static str>,
         /// An entry it refuses to delete.
         pub stuck: Option<&'static str>,
+        /// An entry it says that it deletes, and does not.
+        pub stays: Option<&'static str>,
     }
 
     fn older(names: &[&str]) -> Vec<String> {
@@ -233,6 +378,7 @@ pub(crate) mod tests {
                 keeps: true,
                 alters: None,
                 stuck: None,
+                stays: None,
             }
         }
 
@@ -264,9 +410,203 @@ pub(crate) mod tests {
                     message: "locked".into(),
                 });
             }
-            self.entries.lock().unwrap().remove(entry);
+            if self.stays != Some(entry) {
+                self.entries.lock().unwrap().remove(entry);
+            }
             Ok(())
         }
+    }
+
+    /// Windows' keychain while another program uses it: what it was just asked is not seen at
+    /// once, and an entry that was deleted, and not seen, is there again a moment later.
+    struct Busy {
+        keychain: Memory,
+        /// How many deletions of `back` are undone.
+        undone: AtomicU32,
+        back: &'static str,
+        /// An entry that was written a moment ago: it takes longer to settle.
+        lately: &'static str,
+        /// How many times it was asked to delete after it was asked what it has.
+        rounds: AtomicU32,
+        looked: AtomicBool,
+        /// What appears when it is looked for from then on.
+        later: Mutex<Vec<(Instant, String, String)>>,
+    }
+
+    impl Busy {
+        const SETTLES_IN: Duration = Duration::from_millis(30);
+
+        fn with(entries: &[(&str, &str)], back: &'static str, undone: u32) -> Self {
+            Self {
+                keychain: Memory::with(entries),
+                undone: AtomicU32::new(undone),
+                back,
+                lately: "",
+                rounds: AtomicU32::new(0),
+                looked: AtomicBool::new(true),
+                later: Mutex::default(),
+            }
+        }
+
+        fn appears(&self, entry: &str, value: &str) {
+            let at = Instant::now() + self.settles_in(entry) / 3;
+            let later = (at, entry.to_owned(), value.to_owned());
+            self.later.lock().unwrap().push(later);
+        }
+
+        /// The entries there are once nothing else is going on.
+        fn names(&self) -> Vec<String> {
+            std::thread::sleep(self.settles_in(self.lately));
+            self.settle();
+            self.keychain.names()
+        }
+
+        fn settle(&self) {
+            self.later.lock().unwrap().retain(|(at, entry, value)| {
+                let waits = Instant::now() < *at;
+                if !waits {
+                    let mut entries = self.keychain.entries.lock().unwrap();
+                    entries.insert(entry.clone(), value.clone());
+                }
+                waits
+            });
+        }
+    }
+
+    impl Keychain for Busy {
+        fn available(&self) -> bool {
+            true
+        }
+        fn get(&self, entry: &str) -> Result<Option<Secret>, KeychainError> {
+            self.settle();
+            self.looked.store(true, Ordering::Relaxed);
+            self.keychain.get(entry)
+        }
+        fn set(&self, entry: &str, secret: &Secret) -> Result<(), KeychainError> {
+            self.appears(entry, secret.expose());
+            Ok(())
+        }
+        fn delete(&self, entry: &str) -> Result<(), KeychainError> {
+            self.settle();
+            if self.looked.swap(false, Ordering::Relaxed) {
+                self.rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            let had = self.keychain.entries.lock().unwrap().remove(entry);
+            let left = self.undone.load(Ordering::Relaxed);
+            if let Some(value) = had.filter(|_| entry == self.back && left > 0) {
+                self.undone.store(left - 1, Ordering::Relaxed);
+                self.appears(entry, &value);
+            }
+            Ok(())
+        }
+        fn settles_in(&self, entry: &str) -> Duration {
+            Self::SETTLES_IN * if entry == self.lately { 10 } else { 1 }
+        }
+    }
+
+    #[test]
+    fn an_entry_that_comes_back_is_deleted_again() {
+        for back in ["new", "old"] {
+            let keychain = Busy::with(&[("new", "a"), ("old", "b"), ("other", "c")], back, 1);
+            assert_eq!(forget(&keychain, "new", &older(&["old"])), Ok(()), "{back}");
+            assert_eq!(keychain.names(), ["other"], "{back}");
+        }
+    }
+
+    /// The others settle long before it does.
+    #[test]
+    fn an_entry_written_a_moment_ago_is_waited_for() {
+        for lately in ["a", "b", "c"] {
+            let mut keychain = Busy::with(&[("a", "1"), ("b", "2"), ("c", "3")], lately, 1);
+            keychain.lately = lately;
+            assert_eq!(forget_all(&keychain, &older(&["a", "b", "c"])), []);
+            assert!(keychain.names().is_empty(), "{lately} is back");
+        }
+    }
+
+    /// Only the entry, only for a while, and always as long as any other.
+    #[cfg(windows)]
+    #[test]
+    fn what_this_program_wrote_settles_later() {
+        let (start, moment) = (Instant::now(), Duration::from_millis(1));
+        let mut written = Written::default();
+        assert_eq!(written.settles_in("a", start), SETTLES_IN);
+        written.note("a", start);
+        assert_eq!(written.settles_in("b", start), SETTLES_IN);
+        assert_eq!(written.settles_in("a", start), WRITE_SETTLES_IN);
+        assert_eq!(
+            written.settles_in("a", start + moment),
+            WRITE_SETTLES_IN - moment
+        );
+        // Written again: it counts from then.
+        written.note("a", start + moment);
+        assert_eq!(written.settles_in("a", start + moment), WRITE_SETTLES_IN);
+        let settled = start + moment + WRITE_SETTLES_IN;
+        assert_eq!(written.settles_in("a", settled), SETTLES_IN);
+        assert_eq!(written.settles_in("a", settled - moment), SETTLES_IN);
+        // One that settled is not kept for ever.
+        written.note("b", settled);
+        assert_eq!(written.0.keys().collect::<Vec<_>>(), ["b"]);
+    }
+
+    /// Never told as forgotten, whether it can be seen at once or only a moment later.
+    #[test]
+    fn an_entry_that_stays_is_told() {
+        let told = |back: &str| {
+            Err(KeychainError::NotForgotten {
+                entry: back.to_owned(),
+            })
+        };
+        for (back, other) in [("new", "old"), ("old", "new")] {
+            let entries = [("new", "hunter2"), ("old", "hunter2")];
+            let busy = Busy::with(&entries, back, u32::MAX);
+            assert_eq!(forget(&busy, "new", &older(&["old"])), told(back));
+            assert_eq!(busy.names(), [back], "{other} was forgotten");
+
+            let mut lies = Memory::with(&entries);
+            lies.stays = Some(back);
+            assert_eq!(forget(&lies, "new", &older(&["old"])), told(back));
+            assert_eq!(lies.names(), [back], "{other} was forgotten");
+        }
+        let error = told("new").unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("hunter2"));
+    }
+
+    /// Each that may remain is told, with why, and the others go all the same, however many.
+    #[test]
+    fn of_several_only_those_that_may_remain_are_told() {
+        let mut keychain = Memory::with(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")]);
+        keychain.stuck = Some("a");
+        keychain.stays = Some("c");
+        let left = forget_all(&keychain, &older(&["a", "b", "c", "none"]));
+        assert!(
+            matches!(
+                left.as_slice(),
+                [(a, KeychainError::Failed { .. }), (c, KeychainError::NotForgotten { .. })]
+                    if a == "a" && c == "c"
+            ),
+            "{left:?}"
+        );
+        assert_eq!(keychain.names(), ["a", "c", "d"]);
+        assert_eq!(forget_all(&keychain, &[]), []);
+        keychain.available = false;
+        assert_eq!(forget_all(&keychain, &older(&["a"])), []);
+
+        // One wait is enough for all: those that come back are deleted again together.
+        let names: Vec<String> = (0..20).map(|at| at.to_string()).collect();
+        let entries: Vec<_> = names.iter().map(|name| (name.as_str(), "a")).collect();
+        let busy = Busy::with(&entries, "7", 1);
+        assert_eq!(forget_all(&busy, &names), []);
+        assert_eq!(busy.rounds.load(Ordering::Relaxed), 2);
+        assert!(busy.names().is_empty());
+    }
+
+    #[test]
+    fn a_secret_not_seen_at_once_was_kept() {
+        let keychain = Busy::with(&[], "", 0);
+        let secret = Secret::new("hunter2");
+        assert_eq!(remember(&keychain, "a", &secret), Ok(()));
+        assert_eq!(keychain.names(), ["a"]);
     }
 
     #[test]
@@ -422,6 +762,44 @@ pub(crate) mod tests {
             !shown.contains("hunter2") && !shown.contains("104"),
             "{shown}"
         );
+    }
+
+    /// The real one, on Windows, used from several threads: without its turn, some of these
+    /// entries are there again a moment after they are deleted. Only on GitHub's machines: a
+    /// failure would leave entries in a person's keychain.
+    #[cfg(windows)]
+    #[test]
+    fn the_systems_keychain_deletes_from_several_threads() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            eprintln!("SKIPPED: many entries of the system's keychain, as this is not GitHub's CI");
+            return;
+        }
+        let threads: Vec<_> = (0..8)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    let run = std::process::id();
+                    let names: Vec<_> = (0..100)
+                        .map(|at| format!("~/spelaion-files-test-{run}-{thread}-{at}/password"))
+                        .collect();
+                    for name in &names {
+                        SystemKeychain.set(name, &Secret::new("fake")).unwrap();
+                        assert!(SystemKeychain.get(name).unwrap().is_some(), "{name}");
+                        SystemKeychain.delete(name).unwrap();
+                    }
+                    names
+                })
+            })
+            .collect();
+        let names: Vec<_> = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        let back: Vec<_> = names
+            .iter()
+            .filter(|name| SystemKeychain.get(name) != Ok(None))
+            .collect();
+        assert!(back.is_empty(), "{back:?}");
     }
 
     /// The real one, on Windows, whose store needs no session: an entry of this test's own,
