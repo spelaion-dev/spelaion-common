@@ -22,6 +22,8 @@
 //! - **It ends**: it only starts again with something that it lacked, which it then has. No mark is
 //!   left, which the programs that are started later would have too. So the one that started again
 //!   asks again if the session did not have all of it, and waits as long once more.
+//! - **It is the same program**, also if its file was updated or deleted in the meantime: the same process,
+//!   with the same arguments and the same name.
 //! - A proxy can have a password: what is taken is never said, nor is it in the arguments. What the
 //!   program starts later does have it, as all that it was started with.
 //!
@@ -31,7 +33,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
@@ -81,6 +83,10 @@ const NOBODY: [&str; 3] = [
 
 /// All that the session has to be asked in. It answers in some milliseconds.
 const LIMIT: Duration = Duration::from_secs(1);
+
+/// The program itself and not its file's name, which is of another one, or of none, if it was updated or
+/// deleted since it started.
+const ITSELF: &str = "/proc/self/exe";
 
 /// Something that a program may take of the person's session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +195,7 @@ enum Why {
 /// }
 /// ```
 pub fn join(takes: &Takes) -> Result<(), NotJoined> {
+    take_the_name_back();
     let given = |name: &str| std::env::var_os(name);
     let why = match to_take(takes, &given) {
         Ok(lacks) if lacks.is_empty() => return Ok(()),
@@ -314,13 +321,35 @@ fn address_of(socket: &Path) -> String {
 /// In the same process, so its client still has it. It only returns if it could not.
 fn start_again(lacks: BTreeMap<&'static str, OsString>) -> io::Error {
     let mut arguments = std::env::args_os();
-    // The program itself and not its name, which is of another one, or of none, if it was updated or
-    // deleted since it started.
-    let mut again = Command::new("/proc/self/exe");
+    let mut again = Command::new(ITSELF);
     if let Some(called) = arguments.next() {
         again.arg0(called);
     }
     again.args(arguments).envs(lacks).exec()
+}
+
+/// The system calls a program as the file that it was started by, so one that started again is `exe`, and
+/// who looks for it by its name (`pgrep -x`, `killall`) does not find it.
+fn take_the_name_back() {
+    const NAME: &str = "/proc/self/comm";
+    let called = std::env::args_os().next();
+    let Ok(now) = std::fs::read(NAME) else {
+        return;
+    };
+    if let Some(name) = lost_name(&now, called.as_deref()) {
+        // It is as good a program with the other one.
+        let _ = std::fs::write(NAME, name.as_bytes());
+    }
+}
+
+/// The name that a program had before it started again, if its name `now` is the one that this gives. It
+/// was the last part of what it was `called`, which it still is.
+fn lost_name<'a>(now: &[u8], called: Option<&'a OsStr>) -> Option<&'a OsStr> {
+    let given = Path::new(ITSELF).file_name()?;
+    if now.trim_ascii_end() != given.as_bytes() {
+        return None;
+    }
+    Path::new(called?).file_name()
 }
 
 /// The bus of a session.
@@ -357,10 +386,8 @@ fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, Why> {
     ) else {
         return Ok(None);
     };
-    // Root's is as good: it can do anything anyway, and it makes the one of a container.
     let is_theirs = around.is_dir()
-        && [user, 0].contains(&around.uid())
-        && around.mode() & 0o022 == 0
+        && is_closed_to_others(user, around.uid(), around.mode())
         && about.file_type().is_socket()
         && about.uid() == user;
     if is_theirs {
@@ -368,6 +395,12 @@ fn bus_of(user: u32, sessions: &Path) -> Result<Option<Bus>, Why> {
     } else {
         Err(Why::NotOwn)
     }
+}
+
+/// Whether nobody but `user` can have put what is in a folder of `owner` with this `mode`. Root can, which
+/// is as good: it can do anything anyway, and it makes the one of a container.
+fn is_closed_to_others(user: u32, owner: u32, mode: u32) -> bool {
+    [user, 0].contains(&owner) && mode & 0o022 == 0
 }
 
 /// What the session of the bus of `socket` has, as `NAME=value`. `None`: there is no systemd to ask.
@@ -520,7 +553,7 @@ mod tests {
     /// Who gives an empty one wants none, as `ssh` understands it.
     #[test]
     fn the_ssh_agent_is_taken_if_none_was_given() {
-        let agent = |given, session| {
+        let agent = |given: Variables, session: &[&str]| {
             let taken = takes_of(&by_the_agent(), given, session);
             taken.into_iter().find(|(name, _)| *name == SSH_AGENT)
         };
@@ -739,6 +772,46 @@ mod tests {
             is(b"/a b;unixexec:path=/x,y=%2f\xff"),
             "unix:path=/a%20b%3bunixexec%3apath%3d/x%2cy%3d%252f%ff"
         );
+    }
+
+    #[test]
+    fn a_folder_is_closed_to_others_by_its_owner_and_its_mode() {
+        for (owner, mode, expected) in [
+            (1000, 0o700, true),
+            (1000, 0o755, true),
+            // Root's, as in a container.
+            (0, 0o755, true),
+            (1001, 0o700, false),
+            (1001, 0o755, false),
+            (65534, 0o755, false),
+            (1000, 0o720, false),
+            (1000, 0o702, false),
+            (0, 0o777, false),
+            // Who can only delete their own can put more all the same.
+            (0, 0o1777, false),
+        ] {
+            let is = is_closed_to_others(1000, owner, mode);
+            assert_eq!(is, expected, "{owner} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_program_is_called_as_before_it_started_again() {
+        let lost = |now: &str, called: Option<&str>| {
+            let name = lost_name(now.as_bytes(), called.map(OsStr::new));
+            name.map(|name| name.to_str().unwrap().to_owned())
+        };
+        let expected = Some("a-program".to_owned());
+        assert_eq!(lost("exe\n", Some("a-program")), expected);
+        assert_eq!(lost("exe\n", Some("/usr/bin/a-program")), expected);
+        assert_eq!(lost("exe\n", Some("../bin/a-program")), expected);
+        // It did not start again, or somebody called it so.
+        for now in ["a-program\n", "another\n", "exec\n", "\n", ""] {
+            assert_eq!(lost(now, Some("/usr/bin/a-program")), None, "{now:?}");
+        }
+        for called in [None, Some(""), Some("/"), Some("..")] {
+            assert_eq!(lost("exe\n", called), None, "{called:?}");
+        }
     }
 
     /// A place for sessions, with one of who runs the test, and its bus.
